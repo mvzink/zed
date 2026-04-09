@@ -1,3 +1,4 @@
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -39,6 +40,7 @@ pub struct LinkedWorkspace {
 /// Abstraction over VCS-specific workspace operations for the agent parallel
 /// worktree system. Git delegates to the existing `Repository` entity;
 /// jj shells out to the `jj` CLI.
+#[derive(Clone)]
 pub enum WorkspaceProvider {
     Git {
         repo: Entity<git_store::Repository>,
