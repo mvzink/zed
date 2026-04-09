@@ -1,0 +1,498 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use futures::channel::oneshot;
+use gpui::{App, BackgroundExecutor, Entity};
+use project::git_store;
+
+/// Identifies the VCS backing a workspace provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VcsKind {
+    Git,
+    Jj,
+}
+
+/// Opaque archived state for a workspace.
+/// Git stores staged + unstaged + original commit SHAs.
+/// Jj stores a single change ID (jj already tracks working-copy changes).
+#[derive(Clone, Debug)]
+pub enum ArchiveCheckpoint {
+    Git {
+        staged_commit_hash: String,
+        unstaged_commit_hash: String,
+        original_commit_hash: String,
+    },
+    Jj {
+        change_id: String,
+    },
+}
+
+/// Information about an existing linked workspace.
+#[derive(Clone, Debug)]
+pub struct LinkedWorkspace {
+    pub path: PathBuf,
+    pub display_name: String,
+    /// Branch (git) or bookmark (jj) name, if any.
+    pub ref_name: Option<String>,
+}
+
+/// Abstraction over VCS-specific workspace operations for the agent parallel
+/// worktree system. Git delegates to the existing `Repository` entity;
+/// jj shells out to the `jj` CLI.
+pub enum WorkspaceProvider {
+    Git {
+        repo: Entity<git_store::Repository>,
+    },
+    Jj {
+        repo_root: PathBuf,
+        executor: BackgroundExecutor,
+    },
+}
+
+impl WorkspaceProvider {
+    pub fn kind(&self) -> VcsKind {
+        match self {
+            Self::Git { .. } => VcsKind::Git,
+            Self::Jj { .. } => VcsKind::Jj,
+        }
+    }
+
+    pub fn supports_branch_picker(&self) -> bool {
+        matches!(self, Self::Git { .. })
+    }
+
+    pub fn main_repo_path(&self, cx: &App) -> PathBuf {
+        match self {
+            Self::Git { repo } => repo
+                .read(cx)
+                .snapshot()
+                .work_directory_abs_path
+                .to_path_buf(),
+            Self::Jj { repo_root, .. } => repo_root.clone(),
+        }
+    }
+
+    pub fn path_for_new_workspace(
+        &self,
+        name: &str,
+        directory_setting: &str,
+        cx: &App,
+    ) -> Result<PathBuf> {
+        match self {
+            Self::Git { repo } => repo
+                .read(cx)
+                .path_for_new_linked_worktree(name, directory_setting),
+            Self::Jj { repo_root, .. } => {
+                let project_name = repo_root
+                    .file_name()
+                    .ok_or_else(|| anyhow::anyhow!("repo must have a directory name"))?;
+                let directory = git_store::worktrees_directory_for_repo(
+                    repo_root,
+                    directory_setting,
+                )?;
+                Ok(directory.join(name).join(project_name))
+            }
+        }
+    }
+
+    pub fn create_workspace(
+        &self,
+        path: PathBuf,
+        target: Option<git::repository::CreateWorktreeTarget>,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match self {
+            Self::Git { repo } => {
+                let target = target.expect("git workspace creation requires a CreateWorktreeTarget");
+                repo.update(cx, |repo, _cx| repo.create_worktree(target, path))
+            }
+            Self::Jj {
+                repo_root,
+                executor,
+            } => {
+                let (sender, receiver) = oneshot::channel();
+                let repo_root = repo_root.clone();
+                executor
+                    .spawn(async move {
+                        let result = jj_create_workspace(&repo_root, &path).await;
+                        sender.send(result).ok();
+                    })
+                    .detach();
+                receiver
+            }
+        }
+    }
+
+    pub fn remove_workspace(
+        &self,
+        path: PathBuf,
+        force: bool,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match self {
+            Self::Git { repo } => {
+                repo.update(cx, |repo, _cx| repo.remove_worktree(path, force))
+            }
+            Self::Jj {
+                repo_root,
+                executor,
+            } => {
+                let (sender, receiver) = oneshot::channel();
+                let repo_root = repo_root.clone();
+                executor
+                    .spawn(async move {
+                        let result = jj_remove_workspace(&repo_root, &path).await;
+                        sender.send(result).ok();
+                    })
+                    .detach();
+                receiver
+            }
+        }
+    }
+
+    pub fn create_archive_checkpoint(
+        &self,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<ArchiveCheckpoint>> {
+        match self {
+            Self::Git { repo } => {
+                let head_rx = repo.update(cx, |repo, _cx| repo.head_sha());
+                let checkpoint_rx =
+                    repo.update(cx, |repo, _cx| repo.create_archive_checkpoint());
+                let (sender, receiver) = oneshot::channel();
+                cx.background_executor()
+                    .spawn(async move {
+                        let head_sha = head_rx
+                            .await
+                            .map_err(|_| anyhow::anyhow!("head_sha canceled"))?
+                            .map_err(|e| anyhow::anyhow!("head_sha failed: {e}"))?
+                            .ok_or_else(|| anyhow::anyhow!("HEAD SHA is None"))?;
+                        let (staged, unstaged) = checkpoint_rx
+                            .await
+                            .map_err(|_| anyhow::anyhow!("checkpoint canceled"))??;
+                        sender
+                            .send(Ok(ArchiveCheckpoint::Git {
+                                staged_commit_hash: staged,
+                                unstaged_commit_hash: unstaged,
+                                original_commit_hash: head_sha,
+                            }))
+                            .ok();
+                        anyhow::Ok(())
+                    })
+                    .detach();
+                receiver
+            }
+            Self::Jj {
+                repo_root,
+                executor,
+            } => {
+                let (sender, receiver) = oneshot::channel();
+                let repo_root = repo_root.clone();
+                executor
+                    .spawn(async move {
+                        let result = jj_create_archive_checkpoint(&repo_root).await;
+                        sender.send(result).ok();
+                    })
+                    .detach();
+                receiver
+            }
+        }
+    }
+
+    pub fn restore_archive_checkpoint(
+        &self,
+        checkpoint: &ArchiveCheckpoint,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match (self, checkpoint) {
+            (Self::Git { repo }, ArchiveCheckpoint::Git { staged_commit_hash, unstaged_commit_hash, .. }) => {
+                repo.update(cx, |repo, _cx| {
+                    repo.restore_archive_checkpoint(
+                        staged_commit_hash.clone(),
+                        unstaged_commit_hash.clone(),
+                    )
+                })
+            }
+            (Self::Jj { repo_root, executor }, ArchiveCheckpoint::Jj { change_id }) => {
+                let (sender, receiver) = oneshot::channel();
+                let repo_root = repo_root.clone();
+                let change_id = change_id.clone();
+                executor
+                    .spawn(async move {
+                        let result = jj_restore_archive_checkpoint(&repo_root, &change_id).await;
+                        sender.send(result).ok();
+                    })
+                    .detach();
+                receiver
+            }
+            _ => {
+                let (sender, receiver) = oneshot::channel();
+                sender
+                    .send(Err(anyhow::anyhow!(
+                        "mismatched provider and checkpoint types"
+                    )))
+                    .ok();
+                receiver
+            }
+        }
+    }
+
+    pub fn protect_archived_state(
+        &self,
+        checkpoint: &ArchiveCheckpoint,
+        ref_id: &str,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match (self, checkpoint) {
+            (Self::Git { repo }, ArchiveCheckpoint::Git { unstaged_commit_hash, .. }) => {
+                repo.update(cx, |repo, _cx| {
+                    repo.update_ref(ref_id.to_string(), unstaged_commit_hash.clone())
+                })
+            }
+            (Self::Jj { .. }, _) => {
+                // jj doesn't need GC protection
+                let (sender, receiver) = oneshot::channel();
+                sender.send(Ok(())).ok();
+                receiver
+            }
+            _ => {
+                let (sender, receiver) = oneshot::channel();
+                sender
+                    .send(Err(anyhow::anyhow!(
+                        "mismatched provider and checkpoint types"
+                    )))
+                    .ok();
+                receiver
+            }
+        }
+    }
+
+    pub fn unprotect_archived_state(
+        &self,
+        ref_id: &str,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match self {
+            Self::Git { repo } => {
+                repo.update(cx, |repo, _cx| repo.delete_ref(ref_id.to_string()))
+            }
+            Self::Jj { .. } => {
+                let (sender, receiver) = oneshot::channel();
+                sender.send(Ok(())).ok();
+                receiver
+            }
+        }
+    }
+
+    pub fn recreate_workspace(
+        &self,
+        path: PathBuf,
+        checkpoint: &ArchiveCheckpoint,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match (self, checkpoint) {
+            (Self::Git { repo }, ArchiveCheckpoint::Git { original_commit_hash, .. }) => {
+                repo.update(cx, |repo, _cx| {
+                    repo.create_worktree_detached(path, original_commit_hash.clone())
+                })
+            }
+            (Self::Jj { repo_root, executor }, ArchiveCheckpoint::Jj { change_id }) => {
+                let (sender, receiver) = oneshot::channel();
+                let repo_root = repo_root.clone();
+                let change_id = change_id.clone();
+                executor
+                    .spawn(async move {
+                        let result =
+                            jj_recreate_workspace(&repo_root, &path, &change_id).await;
+                        sender.send(result).ok();
+                    })
+                    .detach();
+                receiver
+            }
+            _ => {
+                let (sender, receiver) = oneshot::channel();
+                sender
+                    .send(Err(anyhow::anyhow!(
+                        "mismatched provider and checkpoint types"
+                    )))
+                    .ok();
+                receiver
+            }
+        }
+    }
+
+    pub fn repair_workspaces(&self, cx: &mut App) -> oneshot::Receiver<Result<()>> {
+        match self {
+            Self::Git { repo } => {
+                repo.update(cx, |repo, _cx| repo.repair_worktrees())
+            }
+            Self::Jj { .. } => {
+                let (sender, receiver) = oneshot::channel();
+                sender.send(Ok(())).ok();
+                receiver
+            }
+        }
+    }
+
+    /// Restore the branch/bookmark after recreating an archived workspace.
+    /// For git, switches to the branch (or creates it if needed).
+    /// For jj, edits the change.
+    pub fn restore_branch(
+        &self,
+        branch_name: &str,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match self {
+            Self::Git { repo } => {
+                repo.update(cx, |repo, _cx| repo.change_branch(branch_name.to_string()))
+            }
+            Self::Jj { .. } => {
+                // jj doesn't need separate branch restoration — the change edit
+                // in restore_archive_checkpoint handles this.
+                let (sender, receiver) = oneshot::channel();
+                sender.send(Ok(())).ok();
+                receiver
+            }
+        }
+    }
+
+    pub fn create_branch_fallback(
+        &self,
+        branch_name: &str,
+        cx: &mut App,
+    ) -> oneshot::Receiver<Result<()>> {
+        match self {
+            Self::Git { repo } => {
+                repo.update(cx, |repo, _cx| {
+                    repo.create_branch(branch_name.to_string(), None)
+                })
+            }
+            Self::Jj { .. } => {
+                let (sender, receiver) = oneshot::channel();
+                sender.send(Ok(())).ok();
+                receiver
+            }
+        }
+    }
+
+    /// For git repos, returns the Entity<Repository> for operations that
+    /// still need direct git-specific access (e.g. branch listing).
+    pub fn git_repo(&self) -> Option<&Entity<git_store::Repository>> {
+        match self {
+            Self::Git { repo } => Some(repo),
+            Self::Jj { .. } => None,
+        }
+    }
+}
+
+// --- jj CLI helpers ---
+
+async fn jj_create_workspace(repo_root: &Path, workspace_path: &Path) -> Result<()> {
+    let workspace_name = workspace_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("workspace path must have a name"))?;
+
+    std::fs::create_dir_all(workspace_path.parent().unwrap_or(workspace_path))?;
+
+    let output = util::command::new_command("jj")
+        .current_dir(repo_root)
+        .args(["workspace", "add", "--name", workspace_name, "--"])
+        .arg(workspace_path)
+        .output()
+        .await?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("jj workspace add failed: {stderr}");
+    }
+}
+
+async fn jj_remove_workspace(repo_root: &Path, workspace_path: &Path) -> Result<()> {
+    let workspace_name = workspace_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("workspace path must have a name"))?;
+
+    let output = util::command::new_command("jj")
+        .current_dir(repo_root)
+        .args(["workspace", "forget", workspace_name])
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        log::warn!("jj workspace forget failed: {stderr}");
+    }
+
+    // Remove the directory regardless of whether forget succeeded,
+    // since the directory may still exist.
+    if workspace_path.exists() {
+        std::fs::remove_dir_all(workspace_path)?;
+    }
+
+    Ok(())
+}
+
+async fn jj_create_archive_checkpoint(repo_root: &Path) -> Result<ArchiveCheckpoint> {
+    let output = util::command::new_command("jj")
+        .current_dir(repo_root)
+        .args(["log", "-r", "@", "--no-graph", "-T", "change_id"])
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("jj log failed: {stderr}");
+    }
+
+    let change_id = String::from_utf8(output.stdout)?.trim().to_string();
+    if change_id.is_empty() {
+        anyhow::bail!("jj returned empty change ID");
+    }
+
+    Ok(ArchiveCheckpoint::Jj { change_id })
+}
+
+async fn jj_restore_archive_checkpoint(repo_root: &Path, change_id: &str) -> Result<()> {
+    let output = util::command::new_command("jj")
+        .current_dir(repo_root)
+        .args(["edit", change_id])
+        .output()
+        .await?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("jj edit failed: {stderr}");
+    }
+}
+
+async fn jj_recreate_workspace(
+    repo_root: &Path,
+    workspace_path: &Path,
+    change_id: &str,
+) -> Result<()> {
+    jj_create_workspace(repo_root, workspace_path).await?;
+    // Edit the archived change in the new workspace
+    let output = util::command::new_command("jj")
+        .current_dir(workspace_path)
+        .args(["edit", change_id])
+        .output()
+        .await?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("jj edit failed after workspace creation: {stderr}");
+    }
+}
+
+/// Check if a path contains a `.jj` directory, indicating a jj repository.
+pub fn is_jj_repo(path: &Path) -> bool {
+    path.join(".jj").is_dir()
+}

@@ -37,6 +37,7 @@ pub mod thread_worktree_archive;
 mod thread_worktree_picker;
 pub mod threads_archive_view;
 mod ui;
+pub(crate) mod workspace_provider;
 
 use std::path::PathBuf;
 use std::rc::Rc;
