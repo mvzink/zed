@@ -3830,6 +3830,16 @@ impl AgentPanel {
             .any(|wt| workspace_provider::is_jj_repo(&wt.read(cx).abs_path()))
     }
 
+    fn detected_providers_support_branches(&self, cx: &App) -> bool {
+        // If any visible worktree is a jj repo, branches aren't applicable.
+        // Only show the branch picker when all providers are git-based.
+        !self
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .any(|wt| workspace_provider::is_jj_repo(&wt.read(cx).abs_path()))
+    }
+
     fn render_start_thread_in_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle(cx);
 
@@ -4285,7 +4295,8 @@ impl AgentPanel {
                             |this| this.child(self.render_start_thread_in_selector(cx)),
                         )
                         .when(
-                            matches!(self.start_thread_in, StartThreadIn::NewWorktree { .. }),
+                            matches!(self.start_thread_in, StartThreadIn::NewWorktree { .. })
+                                && self.detected_providers_support_branches(cx),
                             |this| this.child(self.render_new_worktree_branch_selector(cx)),
                         ),
                 )

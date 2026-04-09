@@ -497,7 +497,7 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
 
                 Some(
                     if is_new_worktree_disabled {
-                        item.tooltip(Tooltip::text("Requires a Git repository in the project"))
+                        item.tooltip(Tooltip::text("Requires a Git or jj repository in the project"))
                     } else {
                         item
                     }
