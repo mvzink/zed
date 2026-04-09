@@ -44,6 +44,7 @@ use crate::{DEFAULT_THREAD_TITLE, ui::AcpOnboardingModal};
 use crate::{ExpandMessageEditor, ThreadHistoryView};
 use crate::{ManageProfiles, ThreadHistoryViewEvent};
 use crate::{ThreadHistory, agent_connection_store::AgentConnectionStore};
+use crate::workspace_provider;
 use agent_settings::{AgentSettings, WindowLayout};
 use ai_onboarding::AgentPanelOnboarding;
 use anyhow::{Context as _, Result, anyhow};
@@ -2208,9 +2209,9 @@ impl AgentPanel {
         let new_target = match action {
             StartThreadIn::LocalProject => StartThreadIn::LocalProject,
             StartThreadIn::NewWorktree { .. } => {
-                if !self.project_has_git_repository(cx) {
+                if !self.project_has_workspace_provider(cx) {
                     log::error!(
-                        "set_start_thread_in: cannot use worktree mode without a git repository"
+                        "set_start_thread_in: cannot use worktree mode without a git or jj repository"
                     );
                     return;
                 }
@@ -2223,9 +2224,9 @@ impl AgentPanel {
                 action.clone()
             }
             StartThreadIn::LinkedWorktree { .. } => {
-                if !self.project_has_git_repository(cx) {
+                if !self.project_has_workspace_provider(cx) {
                     log::error!(
-                        "set_start_thread_in: cannot use LinkedWorktree without a git repository"
+                        "set_start_thread_in: cannot use LinkedWorktree without a git or jj repository"
                     );
                     return;
                 }
@@ -2265,7 +2266,7 @@ impl AgentPanel {
         let start_thread_in = match default {
             NewThreadLocation::LocalProject => StartThreadIn::LocalProject,
             NewThreadLocation::NewWorktree => {
-                if self.project_has_git_repository(cx) {
+                if self.project_has_workspace_provider(cx) {
                     StartThreadIn::NewWorktree {
                         worktree_name: None,
                         branch_target: NewWorktreeBranchTarget::default(),
@@ -2658,18 +2659,31 @@ impl AgentPanel {
     /// When multiple worktrees map to the same repository, the most specific
     /// match wins (deepest work directory path), with a deterministic
     /// tie-break on entity id. Each repository appears at most once.
-    fn classify_worktrees(
+    fn classify_project_paths(
         &self,
         cx: &App,
-    ) -> (Vec<Entity<project::git_store::Repository>>, Vec<PathBuf>) {
+    ) -> (Vec<workspace_provider::WorkspaceProvider>, Vec<PathBuf>) {
         let project = &self.project;
         let repositories = project.read(cx).repositories(cx).clone();
-        let mut git_repos: Vec<Entity<project::git_store::Repository>> = Vec::new();
-        let mut non_git_paths: Vec<PathBuf> = Vec::new();
+        let mut providers: Vec<workspace_provider::WorkspaceProvider> = Vec::new();
+        let mut non_vcs_paths: Vec<PathBuf> = Vec::new();
         let mut seen_repo_ids = std::collections::HashSet::new();
+        let mut seen_jj_roots = std::collections::HashSet::new();
 
         for worktree in project.read(cx).visible_worktrees(cx) {
             let wt_path = worktree.read(cx).abs_path();
+
+            // Check for jj repo first (colocated jj+git repos should use jj)
+            if workspace_provider::is_jj_repo(&wt_path) {
+                let root = wt_path.to_path_buf();
+                if seen_jj_roots.insert(root.clone()) {
+                    providers.push(workspace_provider::WorkspaceProvider::Jj {
+                        repo_root: root,
+                        executor: cx.background_executor().clone(),
+                    });
+                }
+                continue;
+            }
 
             let matching_repo = repositories
                 .iter()
@@ -2693,14 +2707,14 @@ impl AgentPanel {
 
             if let Some((id, repo, _)) = matching_repo {
                 if seen_repo_ids.insert(id) {
-                    git_repos.push(repo);
+                    providers.push(workspace_provider::WorkspaceProvider::Git { repo });
                 }
             } else {
-                non_git_paths.push(wt_path.to_path_buf());
+                non_vcs_paths.push(wt_path.to_path_buf());
             }
         }
 
-        (git_repos, non_git_paths)
+        (providers, non_vcs_paths)
     }
 
     fn resolve_worktree_branch_target(
@@ -2928,19 +2942,38 @@ impl AgentPanel {
         self.worktree_creation_status = Some(WorktreeCreationStatus::Creating);
         cx.notify();
 
-        let (git_repos, non_git_paths) = self.classify_worktrees(cx);
+        let (providers, non_vcs_paths) = self.classify_project_paths(cx);
 
-        if matches!(args, WorktreeCreationArgs::New { .. }) && git_repos.is_empty() {
+        // Separate git repos from jj roots for different handling
+        let git_repos: Vec<Entity<project::git_store::Repository>> = providers
+            .iter()
+            .filter_map(|p| p.git_repo().cloned())
+            .collect();
+        let jj_roots: Vec<PathBuf> = providers
+            .iter()
+            .filter_map(|p| match p {
+                workspace_provider::WorkspaceProvider::Jj { repo_root, .. } => {
+                    Some(repo_root.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        if matches!(args, WorktreeCreationArgs::New { .. })
+            && git_repos.is_empty()
+            && jj_roots.is_empty()
+        {
             self.set_worktree_creation_error(
-                "No git repositories found in the project".into(),
+                "No git or jj repositories found in the project".into(),
                 window,
                 cx,
             );
             return;
         }
 
+        // Branch/worktree receivers are only needed for git repos
         let (branch_receivers, worktree_receivers, worktree_directory_setting) =
-            if matches!(args, WorktreeCreationArgs::New { .. }) {
+            if matches!(args, WorktreeCreationArgs::New { .. }) && !git_repos.is_empty() {
                 (
                     Some(
                         git_repos
@@ -2954,6 +2987,18 @@ impl AgentPanel {
                             .map(|repo| repo.update(cx, |repo, _cx| repo.worktrees()))
                             .collect::<Vec<_>>(),
                     ),
+                    Some(
+                        ProjectSettings::get_global(cx)
+                            .git
+                            .worktree_directory
+                            .clone(),
+                    ),
+                )
+            } else if matches!(args, WorktreeCreationArgs::New { .. }) {
+                // jj-only: still need the directory setting for path computation
+                (
+                    None,
+                    None,
                     Some(
                         ProjectSettings::get_global(cx)
                             .git
@@ -3001,100 +3046,113 @@ impl AgentPanel {
         let selected_agent = self.selected_agent();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let (all_paths, path_remapping, has_non_git) = match args {
+            let (all_paths, path_remapping, has_non_vcs) = match args {
                 WorktreeCreationArgs::New {
                     worktree_name,
                     branch_target,
                 } => {
-                    let branch_receivers = branch_receivers
-                        .expect("branch receivers must be prepared for new worktree creation");
-                    let worktree_receivers = worktree_receivers
-                        .expect("worktree receivers must be prepared for new worktree creation");
                     let worktree_directory_setting = worktree_directory_setting
                         .expect("worktree directory must be prepared for new worktree creation");
 
-                    let mut existing_branches = HashSet::default();
-                    for result in futures::future::join_all(branch_receivers).await {
-                        match result {
-                            Ok(Ok(branches)) => {
-                                for branch in branches {
-                                    existing_branches.insert(branch.name().to_string());
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                Err::<(), _>(err).log_err();
-                            }
-                            Err(_) => {}
-                        }
-                    }
+                    let mut all_created_paths = Vec::new();
+                    let mut path_remapping = Vec::new();
 
-                    let mut occupied_branches = HashSet::default();
-                    for result in futures::future::join_all(worktree_receivers).await {
-                        match result {
-                            Ok(Ok(worktrees)) => {
-                                for worktree in worktrees {
-                                    if let Some(branch_name) = worktree.branch_name() {
-                                        occupied_branches.insert(branch_name.to_string());
+                    // --- Git worktree creation ---
+                    if !git_repos.is_empty() {
+                        let branch_receivers = branch_receivers
+                            .expect("branch receivers must be prepared for git worktree creation");
+                        let worktree_receivers = worktree_receivers
+                            .expect("worktree receivers must be prepared for git worktree creation");
+
+                        let mut existing_branches = HashSet::default();
+                        for result in futures::future::join_all(branch_receivers).await {
+                            match result {
+                                Ok(Ok(branches)) => {
+                                    for branch in branches {
+                                        existing_branches.insert(branch.name().to_string());
                                     }
                                 }
+                                Ok(Err(err)) => {
+                                    Err::<(), _>(err).log_err();
+                                }
+                                Err(_) => {}
                             }
-                            Ok(Err(err)) => {
-                                Err::<(), _>(err).log_err();
-                            }
-                            Err(_) => {}
                         }
-                    }
 
-                    let (branch_name, use_existing_branch, start_point) =
-                        match Self::resolve_worktree_branch_target(
-                            &branch_target,
-                            &existing_branches,
-                            &occupied_branches,
-                        ) {
-                            Ok(target) => target,
-                            Err(err) => {
-                                this.update_in(cx, |this, window, cx| {
-                                    this.set_worktree_creation_error(
-                                        err.to_string().into(),
-                                        window,
-                                        cx,
-                                    );
-                                })?;
-                                return anyhow::Ok(());
+                        let mut occupied_branches = HashSet::default();
+                        for result in futures::future::join_all(worktree_receivers).await {
+                            match result {
+                                Ok(Ok(worktrees)) => {
+                                    for worktree in worktrees {
+                                        if let Some(branch_name) = worktree.branch_name() {
+                                            occupied_branches.insert(branch_name.to_string());
+                                        }
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    Err::<(), _>(err).log_err();
+                                }
+                                Err(_) => {}
                             }
-                        };
+                        }
 
-                    let (creation_infos, path_remapping) =
-                        match this.update_in(cx, |_this, _window, cx| {
-                            Self::start_worktree_creations(
-                                &git_repos,
-                                worktree_name,
-                                &branch_name,
-                                use_existing_branch,
-                                start_point,
-                                &worktree_directory_setting,
-                                cx,
-                            )
-                        }) {
-                            Ok(Ok(result)) => result,
-                            Ok(Err(err)) | Err(err) => {
-                                this.update_in(cx, |this, window, cx| {
-                                    this.set_worktree_creation_error(
-                                        format!("Failed to validate worktree directory: {err}")
+                        let (branch_name, use_existing_branch, start_point) =
+                            match Self::resolve_worktree_branch_target(
+                                &branch_target,
+                                &existing_branches,
+                                &occupied_branches,
+                            ) {
+                                Ok(target) => target,
+                                Err(err) => {
+                                    this.update_in(cx, |this, window, cx| {
+                                        this.set_worktree_creation_error(
+                                            err.to_string().into(),
+                                            window,
+                                            cx,
+                                        );
+                                    })?;
+                                    return anyhow::Ok(());
+                                }
+                            };
+
+                        let (creation_infos, git_remapping) =
+                            match this.update_in(cx, |_this, _window, cx| {
+                                Self::start_worktree_creations(
+                                    &git_repos,
+                                    worktree_name.clone(),
+                                    &branch_name,
+                                    use_existing_branch,
+                                    start_point,
+                                    &worktree_directory_setting,
+                                    cx,
+                                )
+                            }) {
+                                Ok(Ok(result)) => result,
+                                Ok(Err(err)) | Err(err) => {
+                                    this.update_in(cx, |this, window, cx| {
+                                        this.set_worktree_creation_error(
+                                            format!(
+                                                "Failed to validate worktree directory: {err}"
+                                            )
                                             .into(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                                return anyhow::Ok(());
-                            }
-                        };
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                                    return anyhow::Ok(());
+                                }
+                            };
 
-                    let fs = cx.update(|_, cx| <dyn Fs>::global(cx))?;
+                        let fs = cx.update(|_, cx| <dyn Fs>::global(cx))?;
 
-                    let created_paths =
-                        match Self::await_and_rollback_on_failure(creation_infos, fs, cx).await {
+                        let created_paths = match Self::await_and_rollback_on_failure(
+                            creation_infos,
+                            fs,
+                            cx,
+                        )
+                        .await
+                        {
                             Ok(paths) => paths,
                             Err(err) => {
                                 this.update_in(cx, |this, window, cx| {
@@ -3108,16 +3166,100 @@ impl AgentPanel {
                             }
                         };
 
-                    let mut all_paths = created_paths;
-                    let has_non_git = !non_git_paths.is_empty();
-                    all_paths.extend(non_git_paths.iter().cloned());
-                    (all_paths, path_remapping, has_non_git)
+                        all_created_paths.extend(created_paths);
+                        path_remapping = git_remapping;
+                    }
+
+                    // --- jj workspace creation ---
+                    if !jj_roots.is_empty() {
+                        let workspace_name = worktree_name
+                            .clone()
+                            .unwrap_or_else(|| {
+                                crate::branch_names::generate_branch_name(
+                                    &[],
+                                    &mut rand::rng(),
+                                )
+                                .unwrap_or_else(|| "workspace".to_string())
+                            });
+
+                        let executor =
+                            cx.update(|_, cx| cx.background_executor().clone())?;
+
+                        for jj_root in &jj_roots {
+                            let jj_provider = workspace_provider::WorkspaceProvider::Jj {
+                                repo_root: jj_root.clone(),
+                                executor: executor.clone(),
+                            };
+
+                            let new_path = match cx.update(|_, cx| {
+                                jj_provider.path_for_new_workspace(
+                                    &workspace_name,
+                                    &worktree_directory_setting,
+                                    cx,
+                                )
+                            }) {
+                                Ok(Ok(p)) => p,
+                                Ok(Err(err)) | Err(err) => {
+                                    this.update_in(cx, |this, window, cx| {
+                                        this.set_worktree_creation_error(
+                                            format!(
+                                                "Failed to compute jj workspace path: {err}"
+                                            )
+                                            .into(),
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                                    return anyhow::Ok(());
+                                }
+                            };
+
+                            let work_dir = jj_root.clone();
+                            let receiver = cx.update(|_, cx| {
+                                jj_provider.create_workspace(new_path.clone(), None, cx)
+                            })?;
+
+                            match receiver.await {
+                                Ok(Ok(())) => {
+                                    path_remapping
+                                        .push((work_dir, new_path.clone()));
+                                    all_created_paths.push(new_path);
+                                }
+                                Ok(Err(err)) => {
+                                    this.update_in(cx, |this, window, cx| {
+                                        this.set_worktree_creation_error(
+                                            format!("Failed to create jj workspace: {err}")
+                                                .into(),
+                                            window,
+                                            cx,
+                                        );
+                                    })?;
+                                    return anyhow::Ok(());
+                                }
+                                Err(_) => {
+                                    this.update_in(cx, |this, window, cx| {
+                                        this.set_worktree_creation_error(
+                                            "jj workspace creation was canceled".into(),
+                                            window,
+                                            cx,
+                                        );
+                                    })?;
+                                    return anyhow::Ok(());
+                                }
+                            }
+                        }
+                    }
+
+                    let has_non_vcs = !non_vcs_paths.is_empty();
+                    all_created_paths.extend(non_vcs_paths.iter().cloned());
+                    (all_created_paths, path_remapping, has_non_vcs)
                 }
                 WorktreeCreationArgs::Linked { worktree_path } => {
                     let mut all_paths = vec![worktree_path];
-                    let has_non_git = !non_git_paths.is_empty();
-                    all_paths.extend(non_git_paths.iter().cloned());
-                    (all_paths, Vec::new(), has_non_git)
+                    let has_non_vcs = !non_vcs_paths.is_empty();
+                    all_paths.extend(non_vcs_paths.iter().cloned());
+                    (all_paths, Vec::new(), has_non_vcs)
                 }
             };
 
@@ -3139,8 +3281,8 @@ impl AgentPanel {
                 window_handle,
                 active_file_path,
                 path_remapping,
-                non_git_paths,
-                has_non_git,
+                non_vcs_paths,
+                has_non_vcs,
                 content,
                 selected_agent,
                 remote_connection_options,
@@ -3172,8 +3314,8 @@ impl AgentPanel {
         window_handle: Option<gpui::WindowHandle<workspace::MultiWorkspace>>,
         active_file_path: Option<PathBuf>,
         path_remapping: Vec<(PathBuf, PathBuf)>,
-        non_git_paths: Vec<PathBuf>,
-        has_non_git: bool,
+        non_vcs_paths: Vec<PathBuf>,
+        has_non_vcs: bool,
         content: Vec<acp::ContentBlock>,
         selected_agent: Option<Agent>,
         remote_connection_options: Option<RemoteConnectionOptions>,
@@ -3241,7 +3383,7 @@ impl AgentPanel {
 
         window_handle.update(cx, |_multi_workspace, window, cx| {
             new_workspace.update(cx, |workspace, cx| {
-                if has_non_git {
+                if has_non_vcs {
                     let toast_id = workspace::notifications::NotificationId::unique::<AgentPanel>();
                     workspace.show_toast(
                         workspace::Toast::new(
@@ -3269,7 +3411,7 @@ impl AgentPanel {
                         return Some(remapped_path);
                     }
 
-                    for non_git in &non_git_paths {
+                    for non_git in &non_vcs_paths {
                         if original_path.starts_with(non_git) {
                             return Some(original_path);
                         }
@@ -3677,8 +3819,15 @@ impl AgentPanel {
             })
     }
 
-    fn project_has_git_repository(&self, cx: &App) -> bool {
-        !self.project.read(cx).repositories(cx).is_empty()
+    fn project_has_workspace_provider(&self, cx: &App) -> bool {
+        if !self.project.read(cx).repositories(cx).is_empty() {
+            return true;
+        }
+        // Also check for jj repos in visible worktrees
+        self.project
+            .read(cx)
+            .visible_worktrees(cx)
+            .any(|wt| workspace_provider::is_jj_repo(&wt.read(cx).abs_path()))
     }
 
     fn render_start_thread_in_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4132,7 +4281,7 @@ impl AgentPanel {
                         .pl(DynamicSpacing::Base04.rems(cx))
                         .child(agent_selector_menu)
                         .when(
-                            has_visible_worktrees && self.project_has_git_repository(cx),
+                            has_visible_worktrees && self.project_has_workspace_provider(cx),
                             |this| this.child(self.render_start_thread_in_selector(cx)),
                         )
                         .when(
