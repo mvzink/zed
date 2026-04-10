@@ -639,7 +639,7 @@ async fn restore_workspace_git(
     }
 
     // Restore the staged/unstaged state
-    let restore_rx = cx.update(|cx| wt_provider.restore_archive_checkpoint(&checkpoint, cx));
+    let restore_rx = cx.update(|cx| wt_provider.restore_archive_checkpoint(&checkpoint, worktree_path, cx));
     if let Err(error) = restore_rx
         .await
         .map_err(|_| anyhow!("restore_archive_checkpoint canceled"))
@@ -675,7 +675,7 @@ async fn restore_workspace_jj(
             .context("failed to recreate jj workspace")?;
     } else {
         // Workspace directory exists; just edit the archived change
-        let rx = cx.update(|cx| provider.restore_archive_checkpoint(&checkpoint, cx));
+        let rx = cx.update(|cx| provider.restore_archive_checkpoint(&checkpoint, worktree_path, cx));
         rx.await
             .map_err(|_| anyhow!("jj restore_archive_checkpoint was canceled"))?
             .context("failed to restore jj archive checkpoint")?;

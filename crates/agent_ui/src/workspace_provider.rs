@@ -204,6 +204,7 @@ impl WorkspaceProvider {
     pub fn restore_archive_checkpoint(
         &self,
         checkpoint: &ArchiveCheckpoint,
+        workspace_path: &Path,
         cx: &mut App,
     ) -> oneshot::Receiver<Result<()>> {
         match (self, checkpoint) {
@@ -215,13 +216,13 @@ impl WorkspaceProvider {
                     )
                 })
             }
-            (Self::Jj { repo_root, executor }, ArchiveCheckpoint::Jj { change_id }) => {
+            (Self::Jj { executor, .. }, ArchiveCheckpoint::Jj { change_id }) => {
                 let (sender, receiver) = oneshot::channel();
-                let repo_root = repo_root.clone();
+                let workspace_path = workspace_path.to_path_buf();
                 let change_id = change_id.clone();
                 executor
                     .spawn(async move {
-                        let result = jj_restore_archive_checkpoint(&repo_root, &change_id).await;
+                        let result = jj_restore_archive_checkpoint(&workspace_path, &change_id).await;
                         sender.send(result).ok();
                     })
                     .detach();
@@ -549,9 +550,9 @@ async fn jj_create_archive_checkpoint(repo_root: &Path) -> Result<ArchiveCheckpo
     Ok(ArchiveCheckpoint::Jj { change_id })
 }
 
-async fn jj_restore_archive_checkpoint(repo_root: &Path, change_id: &str) -> Result<()> {
+async fn jj_restore_archive_checkpoint(workspace_path: &Path, change_id: &str) -> Result<()> {
     let output = util::command::new_command("jj")
-        .current_dir(repo_root)
+        .current_dir(workspace_path)
         .args(["edit", change_id])
         .output()
         .await?;
