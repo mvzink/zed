@@ -93,7 +93,7 @@ pub enum DebugArgsRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Hash, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskHook {
-    #[serde(alias = "create_git_worktree")]
+    #[serde(alias = "create_git_worktree", alias = "create_worktree")]
     CreateWorktree,
 }
 
