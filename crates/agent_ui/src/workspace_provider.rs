@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use futures::channel::oneshot;
-use gpui::{App, BackgroundExecutor, Entity};
+use gpui::{App, BackgroundExecutor, Entity, Task};
 use project::git_store;
 
 /// Identifies the VCS backing a workspace provider.
@@ -385,9 +385,89 @@ impl WorkspaceProvider {
             Self::Jj { .. } => None,
         }
     }
+
+    /// List existing linked workspaces for this provider.
+    ///
+    /// For git, converts the cached `linked_worktrees` snapshot.
+    /// For jj, runs `jj workspace list` and resolves workspace paths
+    /// from the worktree directory convention.
+    pub fn list_workspaces(
+        &self,
+        worktree_directory_setting: &str,
+        cx: &App,
+    ) -> Task<Result<Vec<LinkedWorkspace>>> {
+        match self {
+            Self::Git { repo } => {
+                let workspaces = repo
+                    .read(cx)
+                    .linked_worktrees()
+                    .iter()
+                    .map(|wt| LinkedWorkspace {
+                        path: wt.path.clone(),
+                        display_name: wt.display_name().to_string(),
+                        ref_name: wt.branch_name().map(|s| s.to_string()),
+                    })
+                    .collect();
+                Task::ready(Ok(workspaces))
+            }
+            Self::Jj {
+                repo_root,
+                executor,
+            } => {
+                let repo_root = repo_root.clone();
+                let setting = worktree_directory_setting.to_string();
+                executor.spawn(async move {
+                    jj_list_workspaces(&repo_root, &setting).await
+                })
+            }
+        }
+    }
 }
 
 // --- jj CLI helpers ---
+
+async fn jj_list_workspaces(
+    repo_root: &Path,
+    worktree_directory_setting: &str,
+) -> Result<Vec<LinkedWorkspace>> {
+    let output = util::command::new_command("jj")
+        .current_dir(repo_root)
+        .args(["workspace", "list"])
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("jj workspace list failed: {stderr}");
+    }
+
+    let stdout = String::from_utf8(output.stdout)?;
+    let workspace_names = parse_jj_workspace_list(&stdout);
+
+    let worktrees_dir =
+        git_store::worktrees_directory_for_repo(repo_root, worktree_directory_setting)?;
+
+    let project_name = repo_root
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("repo root must have a directory name"))?;
+
+    let mut workspaces = Vec::new();
+    for name in workspace_names {
+        if name == "default" {
+            continue;
+        }
+        let path = worktrees_dir.join(&name).join(project_name);
+        if path.exists() {
+            workspaces.push(LinkedWorkspace {
+                path,
+                display_name: name,
+                ref_name: None,
+            });
+        }
+    }
+
+    Ok(workspaces)
+}
 
 async fn jj_create_workspace(repo_root: &Path, workspace_path: &Path) -> Result<()> {
     let workspace_name = workspace_path
