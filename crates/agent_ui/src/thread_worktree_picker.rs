@@ -11,6 +11,7 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::Project;
+use project::project_settings::ProjectSettings;
 use settings::{NewThreadLocation, Settings, update_settings_file};
 use ui::{
     Divider, DocumentationAside, HighlightedLabel, Label, LabelCommon, ListItem, ListItemSpacing,
@@ -27,6 +28,7 @@ pub(crate) struct ThreadWorktreePicker {
     picker: Entity<Picker<ThreadWorktreePickerDelegate>>,
     focus_handle: FocusHandle,
     _subscription: gpui::Subscription,
+    _jj_load_task: Option<Task<()>>,
 }
 
 impl ThreadWorktreePicker {
@@ -98,11 +100,7 @@ impl ThreadWorktreePicker {
 
         let visible_workspaces: Vec<_> = all_linked_workspaces
             .iter()
-            .filter(|ws| {
-                !project_worktree_paths
-                    .iter()
-                    .any(|project_path| *project_path == ws.path)
-            })
+            .filter(|ws| !project_worktree_paths.contains(&ws.path))
             .collect();
 
         let mut initial_matches = vec![
@@ -133,7 +131,7 @@ impl ThreadWorktreePicker {
             matches: initial_matches,
             all_linked_workspaces,
             has_multiple_repositories,
-            project_worktree_paths,
+            project_worktree_paths: project_worktree_paths.clone(),
             selected_index,
             project,
             preserved_branch_target,
@@ -151,10 +149,77 @@ impl ThreadWorktreePicker {
             cx.emit(DismissEvent);
         });
 
+        // Spawn async loading of jj workspaces if any jj repos are detected.
+        let jj_load_task = if !jj_roots.is_empty() && !has_multiple_repositories {
+            let worktree_directory = ProjectSettings::get_global(cx)
+                .git
+                .worktree_directory
+                .clone();
+            let executor = cx.background_executor().clone();
+            let project_worktree_paths = project_worktree_paths.clone();
+
+            let mut workspace_tasks = Vec::new();
+            for jj_root in jj_roots {
+                let provider = workspace_provider::WorkspaceProvider::Jj {
+                    repo_root: jj_root,
+                    executor: executor.clone(),
+                };
+                workspace_tasks.push(provider.list_workspaces(&worktree_directory, cx));
+            }
+
+            let picker = picker.downgrade();
+            Some(cx.spawn(async move |_this, cx| {
+                let mut jj_workspaces = Vec::new();
+                for task in workspace_tasks {
+                    match task.await {
+                        Ok(workspaces) => jj_workspaces.extend(workspaces),
+                        Err(err) => log::warn!("Failed to list jj workspaces: {err}"),
+                    }
+                }
+
+                let jj_workspaces: Vec<_> = jj_workspaces
+                    .into_iter()
+                    .filter(|ws| !project_worktree_paths.contains(&ws.path))
+                    .collect();
+
+                if jj_workspaces.is_empty() {
+                    return;
+                }
+
+                picker
+                    .update(cx, |picker, cx| {
+                        let delegate = &mut picker.delegate;
+                        delegate.all_linked_workspaces.extend(jj_workspaces.clone());
+
+                        // Only add to visible matches if no query is active
+                        // (empty query = initial state showing all entries).
+                        let has_separator = delegate
+                            .matches
+                            .iter()
+                            .any(|m| matches!(m, ThreadWorktreeEntry::Separator));
+                        if !has_separator {
+                            delegate.matches.push(ThreadWorktreeEntry::Separator);
+                        }
+                        for ws in jj_workspaces {
+                            delegate.matches.push(ThreadWorktreeEntry::LinkedWorktree {
+                                workspace: ws,
+                                positions: Vec::new(),
+                            });
+                        }
+
+                        cx.notify();
+                    })
+                    .log_err();
+            }))
+        } else {
+            None
+        };
+
         Self {
             focus_handle: picker.focus_handle(cx),
             picker,
             _subscription: subscription,
+            _jj_load_task: jj_load_task,
         }
     }
 }
@@ -279,12 +344,7 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
         } else {
             self.all_linked_workspaces
                 .iter()
-                .filter(|ws| {
-                    !self
-                        .project_worktree_paths
-                        .iter()
-                        .any(|project_path| *project_path == ws.path)
-                })
+                .filter(|ws| !self.project_worktree_paths.contains(&ws.path))
                 .cloned()
                 .collect()
         };
