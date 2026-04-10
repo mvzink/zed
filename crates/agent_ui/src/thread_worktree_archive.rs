@@ -674,11 +674,25 @@ async fn restore_workspace_jj(
             .map_err(|_| anyhow!("jj workspace recreation was canceled"))?
             .context("failed to recreate jj workspace")?;
     } else {
-        // Workspace directory exists; just edit the archived change
-        let rx = cx.update(|cx| provider.restore_archive_checkpoint(&checkpoint, worktree_path, cx));
-        rx.await
-            .map_err(|_| anyhow!("jj restore_archive_checkpoint was canceled"))?
-            .context("failed to restore jj archive checkpoint")?;
+        // Directory exists — verify jj knows about this workspace before editing.
+        // If the workspace isn't registered (e.g. due to a previous partial cleanup),
+        // recreate it rather than just editing (which would affect the wrong workspace).
+        let is_registered = cx
+            .update(|cx| provider.is_workspace_registered(worktree_path, cx))
+            .await;
+
+        if is_registered {
+            let rx = cx.update(|cx| provider.restore_archive_checkpoint(&checkpoint, worktree_path, cx));
+            rx.await
+                .map_err(|_| anyhow!("jj restore_archive_checkpoint was canceled"))?
+                .context("failed to restore jj archive checkpoint")?;
+        } else {
+            // Re-register workspace and edit the archived change
+            let rx = cx.update(|cx| provider.recreate_workspace(worktree_path.clone(), &checkpoint, cx));
+            rx.await
+                .map_err(|_| anyhow!("jj workspace re-registration was canceled"))?
+                .context("failed to re-register jj workspace")?;
+        }
     }
 
     Ok(worktree_path.clone())

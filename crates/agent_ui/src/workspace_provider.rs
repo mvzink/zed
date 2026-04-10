@@ -337,6 +337,28 @@ impl WorkspaceProvider {
         }
     }
 
+    pub fn is_workspace_registered(
+        &self,
+        workspace_path: &Path,
+        _cx: &mut App,
+    ) -> Task<bool> {
+        match self {
+            Self::Git { .. } => Task::ready(true),
+            Self::Jj {
+                repo_root,
+                executor,
+            } => {
+                let repo_root = repo_root.clone();
+                let workspace_path = workspace_path.to_path_buf();
+                executor.spawn(async move {
+                    jj_is_workspace_registered(&repo_root, &workspace_path)
+                        .await
+                        .unwrap_or(false)
+                })
+            }
+        }
+    }
+
     /// Restore the branch/bookmark after recreating an archived workspace.
     /// For git, switches to the branch (or creates it if needed).
     /// For jj, edits the change.
@@ -610,6 +632,27 @@ pub fn parse_jj_workspace_list(output: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+async fn jj_is_workspace_registered(repo_root: &Path, workspace_path: &Path) -> Result<bool> {
+    let workspace_name = jj_workspace_name_from_path(workspace_path)?;
+
+    let output = util::command::new_command("jj")
+        .current_dir(repo_root)
+        .args(["workspace", "list"])
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "jj workspace list failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let stdout = String::from_utf8(output.stdout)?;
+    let names = parse_jj_workspace_list(&stdout);
+    Ok(names.iter().any(|name| name == workspace_name))
 }
 
 /// Check if a path contains a `.jj` directory, indicating a jj repository.
