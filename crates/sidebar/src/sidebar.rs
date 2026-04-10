@@ -2426,7 +2426,7 @@ impl Sidebar {
 
                 let mut path_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
                 for row in &archived_worktrees {
-                    match thread_worktree_archive::restore_worktree_via_git(row, &mut *cx).await {
+                    match thread_worktree_archive::restore_workspace(row, &mut *cx).await {
                         Ok(restored_path) => {
                             thread_worktree_archive::cleanup_archived_worktree_record(
                                 row, &mut *cx,
@@ -2976,7 +2976,7 @@ impl Sidebar {
                 return Ok(ArchiveWorktreeOutcome::Cancelled);
             }
 
-            if root.worktree_repo.is_some() {
+            if root.provider.is_some() {
                 match thread_worktree_archive::persist_worktree_state(root, cx).await {
                     Ok(id) => {
                         completed_persists.push((id, root.clone()));

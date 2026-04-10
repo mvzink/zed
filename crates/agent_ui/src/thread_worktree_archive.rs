@@ -14,13 +14,13 @@ use util::ResultExt;
 use workspace::{AppState, MultiWorkspace, Workspace};
 
 use crate::thread_metadata_store::{ArchivedWorktree, ThreadMetadataStore};
-use crate::workspace_provider::ArchiveCheckpoint;
+use crate::workspace_provider::{VcsKind, WorkspaceProvider, is_jj_repo};
 
-/// The plan for archiving a single git worktree root.
+/// The plan for archiving a single worktree/workspace root.
 ///
 /// A thread can have multiple folder paths open, so there may be multiple
 /// `RootPlan`s per archival operation. Each one captures everything needed to
-/// persist the worktree's git state and then remove it from disk.
+/// persist the worktree's VCS state and then remove it from disk.
 ///
 /// All fields are gathered synchronously by [`build_root_plan`] while the
 /// worktree is still loaded in open projects. This is important because
@@ -28,29 +28,18 @@ use crate::workspace_provider::ArchiveCheckpoint;
 /// them unavailable for the later async persist/remove steps.
 #[derive(Clone)]
 pub struct RootPlan {
-    /// Absolute path of the git worktree on disk.
+    /// Absolute path of the worktree/workspace on disk.
     pub root_path: PathBuf,
-    /// Absolute path to the main git repository this worktree is linked to.
-    /// Used both for creating a git ref to prevent GC of WIP commits during
-    /// [`persist_worktree_state`], and for `git worktree remove` during
-    /// [`remove_root`].
+    /// Absolute path to the main repository this worktree is linked to.
     pub main_repo_path: PathBuf,
     /// Every open `Project` that has this worktree loaded, so they can all
     /// call `remove_worktree` and release it during [`remove_root`].
-    /// Multiple projects can reference the same path when the user has the
-    /// worktree open in more than one workspace.
     pub affected_projects: Vec<AffectedProject>,
-    /// The `Repository` entity for this worktree, used to run git commands
-    /// (create WIP commits, stage files, reset) during
-    /// [`persist_worktree_state`]. `None` when the `GitStore` hasn't created
-    /// a `Repository` for this worktree yet — in that case,
-    /// `persist_worktree_state` falls back to creating a temporary headless
-    /// project to obtain one.
-    pub worktree_repo: Option<Entity<Repository>>,
-    /// The branch the worktree was on, so it can be restored later.
-    /// `None` if the worktree was in detached HEAD state or if no
-    /// `Repository` entity was available at planning time (in which case
-    /// `persist_worktree_state` reads it from the repo snapshot instead).
+    /// The VCS provider for this worktree. `None` when no `Repository` entity
+    /// was available for git, or when the worktree isn't a linked worktree.
+    /// For jj, this is always `Some` when the path is inside a jj workspace.
+    pub provider: Option<WorkspaceProvider>,
+    /// The branch the worktree was on, so it can be restored later (git only).
     pub branch_name: Option<String>,
 }
 
@@ -72,26 +61,17 @@ fn archived_worktree_ref_name(id: i64) -> String {
     format!("refs/archived-worktrees/{}", id)
 }
 
-/// Builds a [`RootPlan`] for archiving the git worktree at `path`.
+/// Builds a [`RootPlan`] for archiving the worktree/workspace at `path`.
 ///
 /// This is a synchronous planning step that must run *before* any workspace
 /// removal, because it needs live project and repository entities that are
-/// torn down when a workspace is removed. It does three things:
+/// torn down when a workspace is removed.
 ///
-/// 1. Finds every `Project` across all open workspaces that has this
-///    worktree loaded (`affected_projects`).
-/// 2. Looks for a `Repository` entity whose snapshot identifies this path
-///    as a linked worktree (`worktree_repo`), which is needed for the git
-///    operations in [`persist_worktree_state`].
-/// 3. Determines the `main_repo_path` — the parent repo that owns this
-///    linked worktree — needed for both git ref creation and
-///    `git worktree remove`.
+/// For git worktrees: finds the Repository entity, determines the main repo
+/// path, and captures the branch name.
 ///
-/// When no `Repository` entity is available (e.g. the `GitStore` hasn't
-/// finished scanning), the function falls back to deriving `main_repo_path`
-/// from the worktree snapshot's `root_repo_common_dir`. In that case
-/// `worktree_repo` is `None` and [`persist_worktree_state`] will create a
-/// temporary headless project to obtain one.
+/// For jj workspaces: detects `.jj` directory, resolves the main repo root,
+/// and creates a `WorkspaceProvider::Jj`.
 ///
 /// Returns `None` if no open project has this path as a visible worktree.
 pub fn build_root_plan(
@@ -121,6 +101,24 @@ pub fn build_root_plan(
         return None;
     }
 
+    // Check for jj workspace first (jj repos may also have .git via colocated repos,
+    // but jj workspaces created by `jj workspace add` have their own .jj directory).
+    if is_jj_repo(&path) {
+        if let Some(main_repo_path) = resolve_jj_main_repo(&path) {
+            return Some(RootPlan {
+                root_path: path,
+                main_repo_path: main_repo_path.clone(),
+                affected_projects,
+                provider: Some(WorkspaceProvider::Jj {
+                    repo_root: main_repo_path,
+                    executor: cx.background_executor().clone(),
+                }),
+                branch_name: None,
+            });
+        }
+    }
+
+    // Git worktree detection
     let linked_repo = workspaces
         .iter()
         .flat_map(|workspace| {
@@ -150,11 +148,11 @@ pub fn build_root_plan(
             .map(|worktree| worktree.read(cx).snapshot())
     });
 
-    let (main_repo_path, worktree_repo, branch_name) =
+    let (main_repo_path, provider, branch_name) =
         if let Some((linked_snapshot, repo)) = linked_repo {
             (
                 linked_snapshot.original_repo_abs_path.to_path_buf(),
-                Some(repo),
+                Some(WorkspaceProvider::Git { repo }),
                 linked_snapshot
                     .branch
                     .as_ref()
@@ -173,9 +171,32 @@ pub fn build_root_plan(
         root_path: path,
         main_repo_path,
         affected_projects,
-        worktree_repo,
+        provider,
         branch_name,
     })
+}
+
+/// Resolve the main jj repo root from a workspace path.
+///
+/// For jj workspaces created by `jj workspace add`, the `.jj/repo`
+/// entry is a symlink pointing to the main repo's `.jj/repo`. For
+/// the main workspace itself, `.jj/repo` is a real directory.
+fn resolve_jj_main_repo(workspace_path: &Path) -> Option<PathBuf> {
+    let jj_repo = workspace_path.join(".jj").join("repo");
+    if jj_repo.is_symlink() {
+        // Linked workspace: resolve the symlink to find the main repo
+        let resolved = jj_repo.read_link().ok()?;
+        // resolved points to <main_repo>/.jj/repo
+        // We need to go up two levels: .jj/repo -> .jj -> main_repo
+        let jj_dir = resolved.parent()?;
+        let main_repo = jj_dir.parent()?;
+        Some(main_repo.to_path_buf())
+    } else if jj_repo.is_dir() {
+        // This IS the main repo
+        Some(workspace_path.to_path_buf())
+    } else {
+        None
+    }
 }
 
 /// Returns `true` if any unarchived thread other than `current_session_id`
@@ -200,14 +221,13 @@ pub fn path_is_referenced_by_other_unarchived_threads(
         })
 }
 
-/// Removes a worktree from all affected projects and deletes it from disk
-/// via `git worktree remove`.
+/// Removes a worktree from all affected projects and deletes it from disk.
 ///
 /// This is the destructive counterpart to [`persist_worktree_state`]. It
 /// first detaches the worktree from every [`AffectedProject`], waits for
-/// each project to fully release it, then asks the main repository to
-/// delete the worktree directory. If the git removal fails, the worktree
-/// is re-added to each project via [`rollback_root`].
+/// each project to fully release it, then removes the worktree/workspace
+/// via the appropriate VCS provider. If removal fails, the worktree is
+/// re-added to each project via [`rollback_root`].
 pub async fn remove_root(root: RootPlan, cx: &mut AsyncApp) -> Result<()> {
     let release_tasks: Vec<_> = root
         .affected_projects
@@ -242,20 +262,23 @@ async fn remove_root_after_worktree_removal(
         }
     }
 
-    let (repo, _temp_project) = find_or_create_repository(&root.main_repo_path, cx).await?;
-    // force=true is required because the working directory is still dirty
-    // — persist_worktree_state captures state into detached commits without
-    // modifying the real index or working tree, so git refuses to delete
-    // the worktree without --force.
-    let receiver = repo.update(cx, |repo: &mut Repository, _cx| {
-        repo.remove_worktree(root.root_path.clone(), true)
-    });
-    let result = receiver
-        .await
-        .map_err(|_| anyhow!("git worktree removal was canceled"))?;
-    // Keep _temp_project alive until after the await so the headless project isn't dropped mid-operation
-    drop(_temp_project);
-    result
+    if let Some(provider) = &root.provider {
+        // Use the provider to remove the workspace (git or jj)
+        let rx = cx.update(|cx| provider.remove_workspace(root.root_path.clone(), true, cx));
+        rx.await
+            .map_err(|_| anyhow!("workspace removal was canceled"))?
+    } else {
+        // Git fallback: create temp project
+        let (repo, _temp_project) = find_or_create_repository(&root.main_repo_path, cx).await?;
+        let receiver = repo.update(cx, |repo: &mut Repository, _cx| {
+            repo.remove_worktree(root.root_path.clone(), true)
+        });
+        let result = receiver
+            .await
+            .map_err(|_| anyhow!("git worktree removal was canceled"))?;
+        drop(_temp_project);
+        result
+    }
 }
 
 /// Finds a live `Repository` entity for the given path, or creates a temporary
@@ -354,59 +377,52 @@ async fn rollback_root(root: &RootPlan, cx: &mut AsyncApp) {
     }
 }
 
-/// Saves the worktree's full git state so it can be restored later.
+/// Saves the worktree's VCS state so it can be restored later.
 ///
-/// This creates two detached commits (via [`create_archive_checkpoint`] on
-/// the `GitRepository` trait) that capture the staged and unstaged state
-/// without moving any branch ref. The commits are:
-///   - "WIP staged": a tree matching the current index, parented on HEAD
-///   - "WIP unstaged": a tree with all files (including untracked),
-///     parented on the staged commit
+/// For git: creates two detached WIP commits (staged + unstaged) and a
+/// GC-protection ref on the main repo.
 ///
-/// After creating the commits, this function:
-///   1. Records the commit SHAs, branch name, and paths in a DB record.
-///   2. Links every thread referencing this worktree to that record.
-///   3. Creates a git ref on the main repo to prevent GC of the commits.
+/// For jj: captures the current change ID (jj already tracks working-copy
+/// changes inline, so no extra commits are needed).
 ///
 /// On success, returns the archived worktree DB row ID for rollback.
 pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Result<i64> {
-    let (worktree_repo, _temp_worktree_project) = match &root.worktree_repo {
-        Some(worktree_repo) => (worktree_repo.clone(), None),
-        None => find_or_create_repository(&root.root_path, cx).await?,
+    // Obtain the provider, creating a temporary project if needed for git.
+    let (provider, _temp_project) = match &root.provider {
+        Some(provider) => (provider.clone(), None),
+        None => {
+            // Git fallback: create temp project to get a Repository entity
+            let (repo, temp_project) = find_or_create_repository(&root.root_path, cx).await?;
+            (WorkspaceProvider::Git { repo }, temp_project)
+        }
     };
 
-    let original_commit_hash = worktree_repo
-        .update(cx, |repo, _cx| repo.head_sha())
-        .await
-        .map_err(|_| anyhow!("head_sha canceled"))?
-        .context("failed to read original HEAD SHA")?
-        .context("HEAD SHA is None")?;
-
-    // Create two detached WIP commits without moving the branch.
-    let checkpoint_rx = worktree_repo.update(cx, |repo, _cx| repo.create_archive_checkpoint());
-    let (staged_commit_hash, unstaged_commit_hash) = checkpoint_rx
+    // Create the archive checkpoint (git: two detached commits, jj: capture change ID)
+    let checkpoint_rx = cx.update(|cx| provider.create_archive_checkpoint(cx));
+    let checkpoint = checkpoint_rx
         .await
         .map_err(|_| anyhow!("create_archive_checkpoint canceled"))?
         .context("failed to create archive checkpoint")?;
+
+    // Read branch name (git only)
+    let branch_name = root.branch_name.clone().or_else(|| {
+        if let Some(repo) = provider.git_repo() {
+            repo.read_with(cx, |repo, _cx| {
+                repo.snapshot()
+                    .branch
+                    .as_ref()
+                    .map(|branch| branch.name().to_string())
+            })
+        } else {
+            None
+        }
+    });
 
     // Create DB record
     let store = cx.update(|cx| ThreadMetadataStore::global(cx));
     let worktree_path_str = root.root_path.to_string_lossy().to_string();
     let main_repo_path_str = root.main_repo_path.to_string_lossy().to_string();
-    let branch_name = root.branch_name.clone().or_else(|| {
-        worktree_repo.read_with(cx, |repo, _cx| {
-            repo.snapshot()
-                .branch
-                .as_ref()
-                .map(|branch| branch.name().to_string())
-        })
-    });
 
-    let checkpoint = ArchiveCheckpoint::Git {
-        staged_commit_hash: staged_commit_hash.clone(),
-        unstaged_commit_hash: unstaged_commit_hash.clone(),
-        original_commit_hash: original_commit_hash.clone(),
-    };
     let db_result = store
         .read_with(cx, |store, cx| {
             store.create_archived_worktree(
@@ -467,32 +483,64 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
         }
     }
 
-    // Create git ref on main repo to prevent GC of the detached commits.
-    // This is fatal: without the ref, git gc will eventually collect the
-    // WIP commits and a later restore will silently fail.
+    // Protect archived state from GC (git: create ref, jj: no-op)
     let ref_name = archived_worktree_ref_name(archived_worktree_id);
-    let (main_repo, _temp_project) = find_or_create_repository(&root.main_repo_path, cx)
-        .await
-        .context("could not open main repo to create archive ref")?;
-    let rx = main_repo.update(cx, |repo, _cx| {
-        repo.update_ref(ref_name.clone(), unstaged_commit_hash.clone())
-    });
+    let main_provider = build_main_repo_provider(&root.main_repo_path, &provider, cx).await?;
+    let rx = cx.update(|cx| main_provider.provider.protect_archived_state(&checkpoint, &ref_name, cx));
     rx.await
-        .map_err(|_| anyhow!("update_ref canceled"))
+        .map_err(|_| anyhow!("protect_archived_state canceled"))
         .and_then(|r| r)
-        .with_context(|| format!("failed to create ref {ref_name} on main repo"))?;
-    drop(_temp_project);
+        .with_context(|| format!("failed to protect archived state on main repo"))?;
 
     Ok(archived_worktree_id)
 }
 
-/// Undoes a successful [`persist_worktree_state`] by deleting the git ref
-/// on the main repo and removing the DB record. Since the WIP commits are
-/// detached (they don't move any branch), no git reset is needed — the
-/// commits will be garbage-collected once the ref is removed.
+/// A provider for the main repo, potentially with a temporary project to keep it alive.
+struct MainRepoProvider {
+    provider: WorkspaceProvider,
+    _temp_project: Option<Entity<Project>>,
+}
+
+/// Build a WorkspaceProvider for the main repo (needed for git ref operations).
+async fn build_main_repo_provider(
+    main_repo_path: &Path,
+    worktree_provider: &WorkspaceProvider,
+    cx: &mut AsyncApp,
+) -> Result<MainRepoProvider> {
+    match worktree_provider {
+        WorkspaceProvider::Jj {
+            repo_root,
+            executor,
+        } => Ok(MainRepoProvider {
+            provider: WorkspaceProvider::Jj {
+                repo_root: repo_root.clone(),
+                executor: executor.clone(),
+            },
+            _temp_project: None,
+        }),
+        WorkspaceProvider::Git { .. } => {
+            let (repo, temp_project) = find_or_create_repository(main_repo_path, cx)
+                .await
+                .context("could not open main repo")?;
+            Ok(MainRepoProvider {
+                provider: WorkspaceProvider::Git { repo },
+                _temp_project: temp_project,
+            })
+        }
+    }
+}
+
+/// Undoes a successful [`persist_worktree_state`] by removing GC protection
+/// and deleting the DB record.
 pub async fn rollback_persist(archived_worktree_id: i64, root: &RootPlan, cx: &mut AsyncApp) {
-    // Delete the git ref on main repo
-    if let Ok((main_repo, _temp_project)) =
+    // Unprotect archived state (git: delete ref, jj: no-op)
+    if let Some(provider) = &root.provider {
+        if let Ok(main_provider) = build_main_repo_provider(&root.main_repo_path, provider, cx).await {
+            let ref_name = archived_worktree_ref_name(archived_worktree_id);
+            let rx = cx.update(|cx| main_provider.provider.unprotect_archived_state(&ref_name, cx));
+            rx.await.ok().and_then(|r| r.log_err());
+        }
+    } else if let Ok((main_repo, _temp_project)) =
         find_or_create_repository(&root.main_repo_path, cx).await
     {
         let ref_name = archived_worktree_ref_name(archived_worktree_id);
@@ -513,26 +561,33 @@ pub async fn rollback_persist(archived_worktree_id: i64, root: &RootPlan, cx: &m
     }
 }
 
-/// Restores a previously archived worktree back to disk from its DB record.
-///
-/// Creates the git worktree at the original commit (the branch never moved
-/// during archival since WIP commits are detached), switches to the branch,
-/// then uses [`restore_archive_checkpoint`] to reconstruct the staged/
-/// unstaged state from the WIP commit trees.
-pub async fn restore_worktree_via_git(
+/// Restores a previously archived worktree/workspace back to disk from its
+/// DB record. Dispatches to git-specific or jj-specific restore based on
+/// the stored `vcs_kind`.
+pub async fn restore_workspace(
     row: &ArchivedWorktree,
     cx: &mut AsyncApp,
 ) -> Result<PathBuf> {
+    match row.vcs_kind {
+        VcsKind::Git => restore_workspace_git(row, cx).await,
+        VcsKind::Jj => restore_workspace_jj(row, cx).await,
+    }
+}
+
+async fn restore_workspace_git(
+    row: &ArchivedWorktree,
+    cx: &mut AsyncApp,
+) -> Result<PathBuf> {
+    let checkpoint = row.checkpoint()?;
+
     let (main_repo, _temp_project) = find_or_create_repository(&row.main_repo_path, cx).await?;
+    let main_provider = WorkspaceProvider::Git {
+        repo: main_repo.clone(),
+    };
 
     let worktree_path = &row.worktree_path;
     let app_state = current_app_state(cx).context("no app state available")?;
     let already_exists = app_state.fs.metadata(worktree_path).await?.is_some();
-
-    let original_commit_hash = row
-        .original_commit_hash
-        .as_ref()
-        .context("git archived worktree missing original_commit_hash")?;
 
     let created_new_worktree = if already_exists {
         let is_git_worktree =
@@ -541,18 +596,14 @@ pub async fn restore_worktree_via_git(
                 .is_some();
 
         if !is_git_worktree {
-            let rx = main_repo.update(cx, |repo, _cx| repo.repair_worktrees());
+            let rx = cx.update(|cx| main_provider.repair_workspaces(cx));
             rx.await
                 .map_err(|_| anyhow!("worktree repair was canceled"))?
                 .context("failed to repair worktrees")?;
         }
         false
     } else {
-        // Create worktree at the original commit — the branch still points
-        // here because archival used detached commits.
-        let rx = main_repo.update(cx, |repo, _cx| {
-            repo.create_worktree_detached(worktree_path.clone(), original_commit_hash.clone())
-        });
+        let rx = cx.update(|cx| main_provider.recreate_workspace(worktree_path.clone(), &checkpoint, cx));
         rx.await
             .map_err(|_| anyhow!("worktree creation was canceled"))?
             .context("failed to create worktree")?;
@@ -566,20 +617,17 @@ pub async fn restore_worktree_via_git(
             return Err(error);
         }
     };
+    let wt_provider = WorkspaceProvider::Git { repo: wt_repo.clone() };
 
-    // Switch to the branch. Since the branch was never moved during
-    // archival (WIP commits are detached), it still points at
-    // original_commit_hash, so this is essentially a no-op for HEAD.
+    // Switch to the branch
     if let Some(branch_name) = &row.branch_name {
-        let rx = wt_repo.update(cx, |repo, _cx| repo.change_branch(branch_name.clone()));
+        let rx = cx.update(|cx| wt_provider.restore_branch(branch_name, cx));
         if let Err(checkout_error) = rx.await.map_err(|e| anyhow!("{e}")).and_then(|r| r) {
             log::debug!(
-                "change_branch('{}') failed: {checkout_error:#}, trying create_branch",
+                "restore_branch('{}') failed: {checkout_error:#}, trying create_branch_fallback",
                 branch_name
             );
-            let rx = wt_repo.update(cx, |repo, _cx| {
-                repo.create_branch(branch_name.clone(), None)
-            });
+            let rx = cx.update(|cx| wt_provider.create_branch_fallback(branch_name, cx));
             if let Ok(Err(error)) | Err(error) = rx.await.map_err(|e| anyhow!("{e}")) {
                 log::warn!(
                     "Could not create branch '{}': {error} — \
@@ -590,21 +638,8 @@ pub async fn restore_worktree_via_git(
         }
     }
 
-    // Restore the staged/unstaged state from the WIP commit trees.
-    // read-tree --reset -u applies the unstaged tree (including deletions)
-    // to the working directory, then a bare read-tree sets the index to
-    // the staged tree without touching the working directory.
-    let staged_commit_hash = row
-        .staged_commit_hash
-        .as_ref()
-        .context("git archived worktree missing staged_commit_hash")?;
-    let unstaged_commit_hash = row
-        .unstaged_commit_hash
-        .as_ref()
-        .context("git archived worktree missing unstaged_commit_hash")?;
-    let restore_rx = wt_repo.update(cx, |repo, _cx| {
-        repo.restore_archive_checkpoint(staged_commit_hash.clone(), unstaged_commit_hash.clone())
-    });
+    // Restore the staged/unstaged state
+    let restore_rx = cx.update(|cx| wt_provider.restore_archive_checkpoint(&checkpoint, cx));
     if let Err(error) = restore_rx
         .await
         .map_err(|_| anyhow!("restore_archive_checkpoint canceled"))
@@ -612,6 +647,38 @@ pub async fn restore_worktree_via_git(
     {
         remove_new_worktree_on_error(created_new_worktree, &main_repo, worktree_path, cx).await;
         return Err(error.context("failed to restore archive checkpoint"));
+    }
+
+    Ok(worktree_path.clone())
+}
+
+async fn restore_workspace_jj(
+    row: &ArchivedWorktree,
+    cx: &mut AsyncApp,
+) -> Result<PathBuf> {
+    let checkpoint = row.checkpoint()?;
+    let worktree_path = &row.worktree_path;
+
+    let executor = cx.update(|cx| cx.background_executor().clone());
+    let provider = WorkspaceProvider::Jj {
+        repo_root: row.main_repo_path.clone(),
+        executor,
+    };
+
+    let app_state = current_app_state(cx).context("no app state available")?;
+    let already_exists = app_state.fs.metadata(worktree_path).await?.is_some();
+
+    if !already_exists {
+        let rx = cx.update(|cx| provider.recreate_workspace(worktree_path.clone(), &checkpoint, cx));
+        rx.await
+            .map_err(|_| anyhow!("jj workspace recreation was canceled"))?
+            .context("failed to recreate jj workspace")?;
+    } else {
+        // Workspace directory exists; just edit the archived change
+        let rx = cx.update(|cx| provider.restore_archive_checkpoint(&checkpoint, cx));
+        rx.await
+            .map_err(|_| anyhow!("jj restore_archive_checkpoint was canceled"))?
+            .context("failed to restore jj archive checkpoint")?;
     }
 
     Ok(worktree_path.clone())
@@ -631,21 +698,28 @@ async fn remove_new_worktree_on_error(
     }
 }
 
-/// Deletes the git ref and DB records for a single archived worktree.
+/// Removes GC protection and deletes DB records for a single archived worktree.
 /// Used when an archived worktree is no longer referenced by any thread.
 pub async fn cleanup_archived_worktree_record(row: &ArchivedWorktree, cx: &mut AsyncApp) {
-    // Delete the git ref from the main repo
-    if let Ok((main_repo, _temp_project)) = find_or_create_repository(&row.main_repo_path, cx).await
-    {
-        let ref_name = archived_worktree_ref_name(row.id);
-        let rx = main_repo.update(cx, |repo, _cx| repo.delete_ref(ref_name));
-        match rx.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => log::warn!("Failed to delete archive ref: {error}"),
-            Err(_) => log::warn!("Archive ref deletion was canceled"),
+    // Unprotect archived state (git: delete ref, jj: no-op)
+    match row.vcs_kind {
+        VcsKind::Git => {
+            if let Ok((main_repo, _temp_project)) =
+                find_or_create_repository(&row.main_repo_path, cx).await
+            {
+                let ref_name = archived_worktree_ref_name(row.id);
+                let rx = main_repo.update(cx, |repo, _cx| repo.delete_ref(ref_name));
+                match rx.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => log::warn!("Failed to delete archive ref: {error}"),
+                    Err(_) => log::warn!("Archive ref deletion was canceled"),
+                }
+                drop(_temp_project);
+            }
         }
-        // Keep _temp_project alive until after the await so the headless project isn't dropped mid-operation
-        drop(_temp_project);
+        VcsKind::Jj => {
+            // No GC protection to clean up for jj
+        }
     }
 
     // Delete the DB records
