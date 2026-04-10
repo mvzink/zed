@@ -23,6 +23,7 @@ use ui::{App, Context, SharedString};
 use util::ResultExt as _;
 use workspace::PathList;
 
+use crate::workspace_provider::{ArchiveCheckpoint, VcsKind};
 use crate::DEFAULT_THREAD_TITLE;
 
 pub fn init(cx: &mut App) {
@@ -137,46 +138,55 @@ impl From<&ThreadMetadata> for acp_thread::AgentSessionInfo {
     }
 }
 
-/// Record of a git worktree that was archived (deleted from disk) when its
-/// last thread was archived.
-pub struct ArchivedGitWorktree {
+/// Record of a worktree/workspace that was archived (deleted from disk) when
+/// its last thread was archived. Supports both git worktrees and jj workspaces.
+pub struct ArchivedWorktree {
     /// Auto-incrementing primary key.
     pub id: i64,
     /// Absolute path to the directory of the worktree before it was deleted.
-    /// Used when restoring, to put the recreated worktree back where it was.
-    /// If the path already exists on disk, the worktree is assumed to be
-    /// already restored and is used as-is.
     pub worktree_path: PathBuf,
-    /// Absolute path of the main repository ("main worktree") that owned this worktree.
-    /// Used when restoring, to reattach the recreated worktree to the correct main repo.
-    /// If the main repo isn't found on disk, unarchiving fails because we only store
-    /// commit hashes, and without the actual git repo being available, we can't restore
-    /// the files.
+    /// Absolute path of the main repository that owned this worktree.
     pub main_repo_path: PathBuf,
-    /// Branch that was checked out in the worktree at archive time. `None` if
-    /// the worktree was in detached HEAD state, which isn't supported in Zed, but
-    /// could happen if the user made a detached one outside of Zed.
-    /// On restore, we try to switch to this branch. If that fails (e.g. it's
-    /// checked out elsewhere), we auto-generate a new one.
+    /// Branch that was checked out at archive time (git only).
     pub branch_name: Option<String>,
-    /// SHA of the WIP commit that captures files that were staged (but not yet
-    /// committed) at the time of archiving. This commit can be empty if the
-    /// user had no staged files at the time. It sits directly on top of whatever
-    /// the user's last actual commit was.
-    pub staged_commit_hash: String,
-    /// SHA of the WIP commit that captures files that were unstaged (including
-    /// untracked) at the time of archiving. This commit can be empty if the user
-    /// had no unstaged files at the time. It sits on top of `staged_commit_hash`.
-    /// After doing `git reset` past both of these commits, we're back in the state
-    /// we had before archiving, including what was staged, what was unstaged, and
-    /// what was committed.
-    pub unstaged_commit_hash: String,
-    /// SHA of the commit that HEAD pointed at before we created the two WIP
-    /// commits during archival. After resetting past the WIP commits during
-    /// restore, HEAD should land back on this commit. It also serves as a
-    /// pre-restore sanity check (abort if this commit no longer exists in the
-    /// repo) and as a fallback target if the WIP resets fail.
-    pub original_commit_hash: String,
+    /// Which VCS backs this archived worktree.
+    pub vcs_kind: VcsKind,
+    /// Git: SHA of the WIP commit capturing staged files. `None` for jj.
+    pub staged_commit_hash: Option<String>,
+    /// Git: SHA of the WIP commit capturing unstaged files. `None` for jj.
+    pub unstaged_commit_hash: Option<String>,
+    /// Git: SHA of the commit HEAD pointed at before archival. `None` for jj.
+    pub original_commit_hash: Option<String>,
+    /// Jj: the change ID of the working copy at archive time. `None` for git.
+    pub change_id: Option<String>,
+}
+
+impl ArchivedWorktree {
+    /// Reconstruct the [`ArchiveCheckpoint`] from the stored fields.
+    pub fn checkpoint(&self) -> anyhow::Result<ArchiveCheckpoint> {
+        match self.vcs_kind {
+            VcsKind::Git => Ok(ArchiveCheckpoint::Git {
+                staged_commit_hash: self
+                    .staged_commit_hash
+                    .clone()
+                    .context("git archived worktree missing staged_commit_hash")?,
+                unstaged_commit_hash: self
+                    .unstaged_commit_hash
+                    .clone()
+                    .context("git archived worktree missing unstaged_commit_hash")?,
+                original_commit_hash: self
+                    .original_commit_hash
+                    .clone()
+                    .context("git archived worktree missing original_commit_hash")?,
+            }),
+            VcsKind::Jj => Ok(ArchiveCheckpoint::Jj {
+                change_id: self
+                    .change_id
+                    .clone()
+                    .context("jj archived worktree missing change_id")?,
+            }),
+        }
+    }
 }
 
 /// The store holds all metadata needed to show threads in the sidebar/the archive.
@@ -482,20 +492,40 @@ impl ThreadMetadataStore {
         worktree_path: String,
         main_repo_path: String,
         branch_name: Option<String>,
-        staged_commit_hash: String,
-        unstaged_commit_hash: String,
-        original_commit_hash: String,
+        checkpoint: &ArchiveCheckpoint,
         cx: &App,
     ) -> Task<anyhow::Result<i64>> {
         let db = self.db.clone();
+        let (vcs_kind, staged, unstaged, original, change_id) = match checkpoint {
+            ArchiveCheckpoint::Git {
+                staged_commit_hash,
+                unstaged_commit_hash,
+                original_commit_hash,
+            } => (
+                "git".to_string(),
+                Some(staged_commit_hash.clone()),
+                Some(unstaged_commit_hash.clone()),
+                Some(original_commit_hash.clone()),
+                None,
+            ),
+            ArchiveCheckpoint::Jj { change_id } => (
+                "jj".to_string(),
+                None,
+                None,
+                None,
+                Some(change_id.clone()),
+            ),
+        };
         cx.background_spawn(async move {
             db.create_archived_worktree(
                 worktree_path,
                 main_repo_path,
                 branch_name,
-                staged_commit_hash,
-                unstaged_commit_hash,
-                original_commit_hash,
+                vcs_kind,
+                staged,
+                unstaged,
+                original,
+                change_id,
             )
             .await
         })
@@ -518,7 +548,7 @@ impl ThreadMetadataStore {
         &self,
         session_id: String,
         cx: &App,
-    ) -> Task<anyhow::Result<Vec<ArchivedGitWorktree>>> {
+    ) -> Task<anyhow::Result<Vec<ArchivedWorktree>>> {
         let db = self.db.clone();
         cx.background_spawn(async move { db.get_archived_worktrees_for_thread(session_id).await })
     }
@@ -801,6 +831,10 @@ impl Domain for ThreadMetadataDb {
                 PRIMARY KEY (session_id, archived_worktree_id)
             ) STRICT;
         ),
+        sql!(
+            ALTER TABLE archived_git_worktrees ADD COLUMN vcs_kind TEXT;
+            ALTER TABLE archived_git_worktrees ADD COLUMN change_id TEXT;
+        ),
     ];
 }
 
@@ -895,23 +929,27 @@ impl ThreadMetadataDb {
         worktree_path: String,
         main_repo_path: String,
         branch_name: Option<String>,
-        staged_commit_hash: String,
-        unstaged_commit_hash: String,
-        original_commit_hash: String,
+        vcs_kind: String,
+        staged_commit_hash: Option<String>,
+        unstaged_commit_hash: Option<String>,
+        original_commit_hash: Option<String>,
+        change_id: Option<String>,
     ) -> anyhow::Result<i64> {
         self.write(move |conn| {
             let mut stmt = Statement::prepare(
                 conn,
-                "INSERT INTO archived_git_worktrees(worktree_path, main_repo_path, branch_name, staged_commit_hash, unstaged_commit_hash, original_commit_hash) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                "INSERT INTO archived_git_worktrees(worktree_path, main_repo_path, branch_name, vcs_kind, staged_commit_hash, unstaged_commit_hash, original_commit_hash, change_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                  RETURNING id",
             )?;
             let mut i = stmt.bind(&worktree_path, 1)?;
             i = stmt.bind(&main_repo_path, i)?;
             i = stmt.bind(&branch_name, i)?;
+            i = stmt.bind(&vcs_kind, i)?;
             i = stmt.bind(&staged_commit_hash, i)?;
             i = stmt.bind(&unstaged_commit_hash, i)?;
-            stmt.bind(&original_commit_hash, i)?;
+            i = stmt.bind(&original_commit_hash, i)?;
+            stmt.bind(&change_id, i)?;
             stmt.maybe_row::<i64>()?.context("expected RETURNING id")
         })
         .await
@@ -938,9 +976,9 @@ impl ThreadMetadataDb {
     pub async fn get_archived_worktrees_for_thread(
         &self,
         session_id: String,
-    ) -> anyhow::Result<Vec<ArchivedGitWorktree>> {
-        self.select_bound::<String, ArchivedGitWorktree>(
-            "SELECT a.id, a.worktree_path, a.main_repo_path, a.branch_name, a.staged_commit_hash, a.unstaged_commit_hash, a.original_commit_hash \
+    ) -> anyhow::Result<Vec<ArchivedWorktree>> {
+        self.select_bound::<String, ArchivedWorktree>(
+            "SELECT a.id, a.worktree_path, a.main_repo_path, a.branch_name, a.vcs_kind, a.staged_commit_hash, a.unstaged_commit_hash, a.original_commit_hash, a.change_id \
              FROM archived_git_worktrees a \
              JOIN thread_archived_worktrees t ON a.id = t.archived_worktree_id \
              WHERE t.session_id = ?1",
@@ -1051,25 +1089,34 @@ impl Column for ThreadMetadata {
     }
 }
 
-impl Column for ArchivedGitWorktree {
+impl Column for ArchivedWorktree {
     fn column(statement: &mut Statement, start_index: i32) -> anyhow::Result<(Self, i32)> {
         let (id, next): (i64, i32) = Column::column(statement, start_index)?;
         let (worktree_path_str, next): (String, i32) = Column::column(statement, next)?;
         let (main_repo_path_str, next): (String, i32) = Column::column(statement, next)?;
         let (branch_name, next): (Option<String>, i32) = Column::column(statement, next)?;
-        let (staged_commit_hash, next): (String, i32) = Column::column(statement, next)?;
-        let (unstaged_commit_hash, next): (String, i32) = Column::column(statement, next)?;
-        let (original_commit_hash, next): (String, i32) = Column::column(statement, next)?;
+        let (vcs_kind_str, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (staged_commit_hash, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (unstaged_commit_hash, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (original_commit_hash, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (change_id, next): (Option<String>, i32) = Column::column(statement, next)?;
+
+        let vcs_kind = match vcs_kind_str.as_deref() {
+            Some("jj") => VcsKind::Jj,
+            _ => VcsKind::Git,
+        };
 
         Ok((
-            ArchivedGitWorktree {
+            ArchivedWorktree {
                 id,
                 worktree_path: PathBuf::from(worktree_path_str),
                 main_repo_path: PathBuf::from(main_repo_path_str),
                 branch_name,
+                vcs_kind,
                 staged_commit_hash,
                 unstaged_commit_hash,
                 original_commit_hash,
+                change_id,
             },
             next,
         ))
@@ -2209,15 +2256,19 @@ mod tests {
         init_test(cx);
         let store = cx.update(|cx| ThreadMetadataStore::global(cx));
 
+        let checkpoint = ArchiveCheckpoint::Git {
+            staged_commit_hash: "staged_aaa".to_string(),
+            unstaged_commit_hash: "unstaged_bbb".to_string(),
+            original_commit_hash: "original_000".to_string(),
+        };
+
         let id = store
             .read_with(cx, |store, cx| {
                 store.create_archived_worktree(
                     "/tmp/worktree".to_string(),
                     "/home/user/repo".to_string(),
                     Some("feature-branch".to_string()),
-                    "staged_aaa".to_string(),
-                    "unstaged_bbb".to_string(),
-                    "original_000".to_string(),
+                    &checkpoint,
                     cx,
                 )
             })
@@ -2244,9 +2295,69 @@ mod tests {
         assert_eq!(wt.worktree_path, PathBuf::from("/tmp/worktree"));
         assert_eq!(wt.main_repo_path, PathBuf::from("/home/user/repo"));
         assert_eq!(wt.branch_name.as_deref(), Some("feature-branch"));
-        assert_eq!(wt.staged_commit_hash, "staged_aaa");
-        assert_eq!(wt.unstaged_commit_hash, "unstaged_bbb");
-        assert_eq!(wt.original_commit_hash, "original_000");
+        assert_eq!(wt.vcs_kind, VcsKind::Git);
+        assert_eq!(wt.staged_commit_hash.as_deref(), Some("staged_aaa"));
+        assert_eq!(wt.unstaged_commit_hash.as_deref(), Some("unstaged_bbb"));
+        assert_eq!(wt.original_commit_hash.as_deref(), Some("original_000"));
+        assert!(wt.change_id.is_none());
+    }
+
+    #[gpui::test]
+    async fn test_create_and_retrieve_jj_archived_worktree(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+
+        let checkpoint = ArchiveCheckpoint::Jj {
+            change_id: "abc123def456".to_string(),
+        };
+
+        let id = store
+            .read_with(cx, |store, cx| {
+                store.create_archived_worktree(
+                    "/tmp/jj-workspace".to_string(),
+                    "/home/user/jj-repo".to_string(),
+                    None,
+                    &checkpoint,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        store
+            .read_with(cx, |store, cx| {
+                store.link_thread_to_archived_worktree("session-1".to_string(), id, cx)
+            })
+            .await
+            .unwrap();
+
+        let worktrees = store
+            .read_with(cx, |store, cx| {
+                store.get_archived_worktrees_for_thread("session-1".to_string(), cx)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(worktrees.len(), 1);
+        let wt = &worktrees[0];
+        assert_eq!(wt.id, id);
+        assert_eq!(wt.worktree_path, PathBuf::from("/tmp/jj-workspace"));
+        assert_eq!(wt.main_repo_path, PathBuf::from("/home/user/jj-repo"));
+        assert!(wt.branch_name.is_none());
+        assert_eq!(wt.vcs_kind, VcsKind::Jj);
+        assert!(wt.staged_commit_hash.is_none());
+        assert!(wt.unstaged_commit_hash.is_none());
+        assert!(wt.original_commit_hash.is_none());
+        assert_eq!(wt.change_id.as_deref(), Some("abc123def456"));
+
+        // Verify checkpoint() round-trips correctly
+        let restored = wt.checkpoint().unwrap();
+        match restored {
+            ArchiveCheckpoint::Jj { change_id } => {
+                assert_eq!(change_id, "abc123def456");
+            }
+            _ => panic!("expected Jj checkpoint"),
+        }
     }
 
     #[gpui::test]
@@ -2260,9 +2371,11 @@ mod tests {
                     "/tmp/worktree".to_string(),
                     "/home/user/repo".to_string(),
                     Some("main".to_string()),
-                    "deadbeef".to_string(),
-                    "deadbeef".to_string(),
-                    "original_000".to_string(),
+                    &ArchiveCheckpoint::Git {
+                        staged_commit_hash: "deadbeef".to_string(),
+                        unstaged_commit_hash: "deadbeef".to_string(),
+                        original_commit_hash: "original_000".to_string(),
+                    },
                     cx,
                 )
             })
@@ -2301,9 +2414,11 @@ mod tests {
                     "/tmp/worktree".to_string(),
                     "/home/user/repo".to_string(),
                     None,
-                    "abc123".to_string(),
-                    "abc123".to_string(),
-                    "original_000".to_string(),
+                    &ArchiveCheckpoint::Git {
+                        staged_commit_hash: "abc123".to_string(),
+                        unstaged_commit_hash: "abc123".to_string(),
+                        original_commit_hash: "original_000".to_string(),
+                    },
                     cx,
                 )
             })
@@ -2536,9 +2651,11 @@ mod tests {
                     "/projects/worktree-a".to_string(),
                     "/home/user/repo".to_string(),
                     Some("branch-a".to_string()),
-                    "staged_a".to_string(),
-                    "unstaged_a".to_string(),
-                    "original_000".to_string(),
+                    &ArchiveCheckpoint::Git {
+                        staged_commit_hash: "staged_a".to_string(),
+                        unstaged_commit_hash: "unstaged_a".to_string(),
+                        original_commit_hash: "original_000".to_string(),
+                    },
                     cx,
                 )
             })
@@ -2551,9 +2668,11 @@ mod tests {
                     "/projects/worktree-b".to_string(),
                     "/home/user/repo".to_string(),
                     Some("branch-b".to_string()),
-                    "staged_b".to_string(),
-                    "unstaged_b".to_string(),
-                    "original_000".to_string(),
+                    &ArchiveCheckpoint::Git {
+                        staged_commit_hash: "staged_b".to_string(),
+                        unstaged_commit_hash: "unstaged_b".to_string(),
+                        original_commit_hash: "original_000".to_string(),
+                    },
                     cx,
                 )
             })

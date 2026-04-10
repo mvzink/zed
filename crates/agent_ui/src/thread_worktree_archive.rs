@@ -13,7 +13,8 @@ use project::{
 use util::ResultExt;
 use workspace::{AppState, MultiWorkspace, Workspace};
 
-use crate::thread_metadata_store::{ArchivedGitWorktree, ThreadMetadataStore};
+use crate::thread_metadata_store::{ArchivedWorktree, ThreadMetadataStore};
+use crate::workspace_provider::ArchiveCheckpoint;
 
 /// The plan for archiving a single git worktree root.
 ///
@@ -401,15 +402,18 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
         })
     });
 
+    let checkpoint = ArchiveCheckpoint::Git {
+        staged_commit_hash: staged_commit_hash.clone(),
+        unstaged_commit_hash: unstaged_commit_hash.clone(),
+        original_commit_hash: original_commit_hash.clone(),
+    };
     let db_result = store
         .read_with(cx, |store, cx| {
             store.create_archived_worktree(
                 worktree_path_str.clone(),
                 main_repo_path_str.clone(),
                 branch_name.clone(),
-                staged_commit_hash.clone(),
-                unstaged_commit_hash.clone(),
-                original_commit_hash.clone(),
+                &checkpoint,
                 cx,
             )
         })
@@ -516,7 +520,7 @@ pub async fn rollback_persist(archived_worktree_id: i64, root: &RootPlan, cx: &m
 /// then uses [`restore_archive_checkpoint`] to reconstruct the staged/
 /// unstaged state from the WIP commit trees.
 pub async fn restore_worktree_via_git(
-    row: &ArchivedGitWorktree,
+    row: &ArchivedWorktree,
     cx: &mut AsyncApp,
 ) -> Result<PathBuf> {
     let (main_repo, _temp_project) = find_or_create_repository(&row.main_repo_path, cx).await?;
@@ -524,6 +528,11 @@ pub async fn restore_worktree_via_git(
     let worktree_path = &row.worktree_path;
     let app_state = current_app_state(cx).context("no app state available")?;
     let already_exists = app_state.fs.metadata(worktree_path).await?.is_some();
+
+    let original_commit_hash = row
+        .original_commit_hash
+        .as_ref()
+        .context("git archived worktree missing original_commit_hash")?;
 
     let created_new_worktree = if already_exists {
         let is_git_worktree =
@@ -542,7 +551,7 @@ pub async fn restore_worktree_via_git(
         // Create worktree at the original commit — the branch still points
         // here because archival used detached commits.
         let rx = main_repo.update(cx, |repo, _cx| {
-            repo.create_worktree_detached(worktree_path.clone(), row.original_commit_hash.clone())
+            repo.create_worktree_detached(worktree_path.clone(), original_commit_hash.clone())
         });
         rx.await
             .map_err(|_| anyhow!("worktree creation was canceled"))?
@@ -585,11 +594,16 @@ pub async fn restore_worktree_via_git(
     // read-tree --reset -u applies the unstaged tree (including deletions)
     // to the working directory, then a bare read-tree sets the index to
     // the staged tree without touching the working directory.
+    let staged_commit_hash = row
+        .staged_commit_hash
+        .as_ref()
+        .context("git archived worktree missing staged_commit_hash")?;
+    let unstaged_commit_hash = row
+        .unstaged_commit_hash
+        .as_ref()
+        .context("git archived worktree missing unstaged_commit_hash")?;
     let restore_rx = wt_repo.update(cx, |repo, _cx| {
-        repo.restore_archive_checkpoint(
-            row.staged_commit_hash.clone(),
-            row.unstaged_commit_hash.clone(),
-        )
+        repo.restore_archive_checkpoint(staged_commit_hash.clone(), unstaged_commit_hash.clone())
     });
     if let Err(error) = restore_rx
         .await
@@ -619,7 +633,7 @@ async fn remove_new_worktree_on_error(
 
 /// Deletes the git ref and DB records for a single archived worktree.
 /// Used when an archived worktree is no longer referenced by any thread.
-pub async fn cleanup_archived_worktree_record(row: &ArchivedGitWorktree, cx: &mut AsyncApp) {
+pub async fn cleanup_archived_worktree_record(row: &ArchivedWorktree, cx: &mut AsyncApp) {
     // Delete the git ref from the main repo
     if let Ok((main_repo, _temp_project)) = find_or_create_repository(&row.main_repo_path, cx).await
     {
