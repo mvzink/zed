@@ -398,7 +398,7 @@ pub async fn persist_worktree_state(root: &RootPlan, cx: &mut AsyncApp) -> Resul
     };
 
     // Create the archive checkpoint (git: two detached commits, jj: capture change ID)
-    let checkpoint_rx = cx.update(|cx| provider.create_archive_checkpoint(cx));
+    let checkpoint_rx = cx.update(|cx| provider.create_archive_checkpoint(&root.root_path, cx));
     let checkpoint = checkpoint_rx
         .await
         .map_err(|_| anyhow!("create_archive_checkpoint canceled"))?

@@ -154,6 +154,7 @@ impl WorkspaceProvider {
 
     pub fn create_archive_checkpoint(
         &self,
+        workspace_path: &Path,
         cx: &mut App,
     ) -> oneshot::Receiver<Result<ArchiveCheckpoint>> {
         match self {
@@ -185,14 +186,14 @@ impl WorkspaceProvider {
                 receiver
             }
             Self::Jj {
-                repo_root,
                 executor,
+                ..
             } => {
                 let (sender, receiver) = oneshot::channel();
-                let repo_root = repo_root.clone();
+                let workspace_path = workspace_path.to_path_buf();
                 executor
                     .spawn(async move {
-                        let result = jj_create_archive_checkpoint(&repo_root).await;
+                        let result = jj_create_archive_checkpoint(&workspace_path).await;
                         sender.send(result).ok();
                     })
                     .detach();
@@ -558,9 +559,9 @@ async fn jj_remove_workspace(repo_root: &Path, workspace_path: &Path) -> Result<
     Ok(())
 }
 
-async fn jj_create_archive_checkpoint(repo_root: &Path) -> Result<ArchiveCheckpoint> {
+async fn jj_create_archive_checkpoint(workspace_path: &Path) -> Result<ArchiveCheckpoint> {
     let output = util::command::new_command("jj")
-        .current_dir(repo_root)
+        .current_dir(workspace_path)
         .args(["log", "-r", "@", "--no-graph", "-T", "change_id"])
         .output()
         .await?;
