@@ -374,7 +374,7 @@ impl WorktreeListDelegate {
                 })?;
 
             if is_local {
-                workspace
+                let new_workspace = workspace
                     .update_in(cx, |workspace, window, cx| {
                         workspace.open_workspace_for_paths(
                             OpenMode::Activate,
@@ -384,6 +384,9 @@ impl WorktreeListDelegate {
                         )
                     })?
                     .await?;
+                new_workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.run_create_worktree_tasks(window, cx);
+                })?;
             } else if let Some(connection_options) = connection_options {
                 open_remote_worktree(
                     connection_options,
