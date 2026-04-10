@@ -1025,10 +1025,10 @@ impl ContextProvider for BasicContextProvider {
                 .read(cx)
                 .original_repo_path_for_worktree(worktree_id, cx)
             {
-                task_variables.insert(
-                    VariableName::MainGitWorktree,
-                    path.to_string_lossy().into_owned(),
-                );
+                let path_string = path.to_string_lossy().into_owned();
+                task_variables
+                    .insert(VariableName::MainGitWorktree, path_string.clone());
+                task_variables.insert(VariableName::MainWorkspace, path_string);
             }
         }
 
