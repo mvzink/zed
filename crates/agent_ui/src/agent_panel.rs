@@ -681,11 +681,21 @@ impl StartThreadIn {
                 label: worktree_name.clone().into(),
                 suffix: None,
             },
-            Self::NewWorktree { .. } => StartThreadInLabel {
-                prefix: None,
-                label: "New Git Worktree".into(),
-                suffix: None,
-            },
+            Self::NewWorktree { .. } => {
+                let has_jj = project.visible_worktrees(cx).any(|wt| {
+                    workspace_provider::is_jj_repo(&wt.read(cx).abs_path())
+                });
+                StartThreadInLabel {
+                    prefix: None,
+                    label: if has_jj {
+                        "New jj Workspace"
+                    } else {
+                        "New Git Worktree"
+                    }
+                    .into(),
+                    suffix: None,
+                }
+            }
             Self::LinkedWorktree { display_name, .. } => StartThreadInLabel {
                 prefix: Some("From:".into()),
                 label: display_name.clone().into(),

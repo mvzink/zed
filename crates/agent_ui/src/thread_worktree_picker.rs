@@ -127,10 +127,12 @@ impl ThreadWorktreePicker {
                 .unwrap_or(0),
         };
 
+        let has_jj = !jj_roots.is_empty();
         let delegate = ThreadWorktreePickerDelegate {
             matches: initial_matches,
             all_linked_workspaces,
             has_multiple_repositories,
+            has_jj,
             project_worktree_paths: project_worktree_paths.clone(),
             selected_index,
             project,
@@ -263,6 +265,7 @@ pub(crate) struct ThreadWorktreePickerDelegate {
     matches: Vec<ThreadWorktreeEntry>,
     all_linked_workspaces: Vec<LinkedWorkspace>,
     has_multiple_repositories: bool,
+    has_jj: bool,
     project_worktree_paths: Vec<PathBuf>,
     selected_index: usize,
     preserved_branch_target: NewWorktreeBranchTarget,
@@ -575,13 +578,21 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
                             .min_w_0()
                             .overflow_hidden()
                             .child(
-                                Label::new("New Git Worktree")
+                                Label::new(if self.has_jj {
+                                    "New jj Workspace"
+                                } else {
+                                    "New Git Worktree"
+                                })
                                     .when(is_new_worktree_disabled, |this| {
                                         this.color(Color::Disabled)
                                     }),
                             )
                             .child(
-                                Label::new("Get a fresh new worktree")
+                                Label::new(if self.has_jj {
+                                    "Get a fresh new workspace"
+                                } else {
+                                    "Get a fresh new worktree"
+                                })
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             ),
