@@ -494,7 +494,55 @@ async fn jj_recreate_workspace(
     }
 }
 
+/// Parse workspace names from `jj workspace list` default output.
+///
+/// Each line of the output has the format:
+///   workspace_name: change_id_short commit_id_short description
+///
+/// Returns a list of workspace names (including "default").
+pub fn parse_jj_workspace_list(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let name = line.split(':').next()?.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect()
+}
+
 /// Check if a path contains a `.jj` directory, indicating a jj repository.
 pub fn is_jj_repo(path: &Path) -> bool {
     path.join(".jj").is_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_jj_workspace_list_multiple() {
+        let output = "\
+default: rlvkpntz 3a0a0e8b (empty) (no description set)
+my-workspace: zsqkmkoo 1a2b3c4d Add feature X
+another-ws: xpqrstyz 5e6f7a8b Fix bug in parser";
+        let names = parse_jj_workspace_list(output);
+        assert_eq!(names, vec!["default", "my-workspace", "another-ws"]);
+    }
+
+    #[test]
+    fn test_parse_jj_workspace_list_default_only() {
+        let output = "default: rlvkpntz 3a0a0e8b (empty) (no description set)\n";
+        let names = parse_jj_workspace_list(output);
+        assert_eq!(names, vec!["default"]);
+    }
+
+    #[test]
+    fn test_parse_jj_workspace_list_empty() {
+        let names = parse_jj_workspace_list("");
+        assert!(names.is_empty());
+    }
 }
