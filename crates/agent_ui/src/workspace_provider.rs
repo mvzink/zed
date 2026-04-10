@@ -469,11 +469,25 @@ async fn jj_list_workspaces(
     Ok(workspaces)
 }
 
-async fn jj_create_workspace(repo_root: &Path, workspace_path: &Path) -> Result<()> {
-    let workspace_name = workspace_path
-        .file_name()
+/// Extract the jj workspace name from a workspace path.
+///
+/// The path structure is `worktrees_dir / workspace_name / project_name`,
+/// so the workspace name is the parent directory's file_name, not the
+/// leaf component (which is the project name).
+fn jj_workspace_name_from_path(workspace_path: &Path) -> Result<&str> {
+    workspace_path
+        .parent()
+        .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("workspace path must have a name"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "workspace path must have the form <worktrees_dir>/<workspace_name>/<project_name>"
+            )
+        })
+}
+
+async fn jj_create_workspace(repo_root: &Path, workspace_path: &Path) -> Result<()> {
+    let workspace_name = jj_workspace_name_from_path(workspace_path)?;
 
     std::fs::create_dir_all(workspace_path.parent().unwrap_or(workspace_path))?;
 
@@ -493,10 +507,7 @@ async fn jj_create_workspace(repo_root: &Path, workspace_path: &Path) -> Result<
 }
 
 async fn jj_remove_workspace(repo_root: &Path, workspace_path: &Path) -> Result<()> {
-    let workspace_name = workspace_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("workspace path must have a name"))?;
+    let workspace_name = jj_workspace_name_from_path(workspace_path)?;
 
     let output = util::command::new_command("jj")
         .current_dir(repo_root)
@@ -624,5 +635,21 @@ another-ws: xpqrstyz 5e6f7a8b Fix bug in parser";
     fn test_parse_jj_workspace_list_empty() {
         let names = parse_jj_workspace_list("");
         assert!(names.is_empty());
+    }
+
+    #[test]
+    fn test_jj_workspace_name_from_path() {
+        // Path structure: worktrees_dir / workspace_name / project_name
+        let path = Path::new("/home/user/worktrees/glacial-pass/readyset");
+        assert_eq!(
+            jj_workspace_name_from_path(path).unwrap(),
+            "glacial-pass"
+        );
+    }
+
+    #[test]
+    fn test_jj_workspace_name_from_path_no_parent() {
+        let path = Path::new("/readyset");
+        assert!(jj_workspace_name_from_path(path).is_err());
     }
 }
