@@ -516,15 +516,21 @@ async fn jj_remove_workspace(repo_root: &Path, workspace_path: &Path) -> Result<
         .output()
         .await?;
 
-    if !output.status.success() {
+    let forget_error = if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        log::warn!("jj workspace forget failed: {stderr}");
-    }
+        Some(anyhow::anyhow!("jj workspace forget failed: {stderr}"))
+    } else {
+        None
+    };
 
     // Remove the directory regardless of whether forget succeeded,
-    // since the directory may still exist.
+    // since the directory may still exist from a previous partial cleanup.
     if workspace_path.exists() {
         std::fs::remove_dir_all(workspace_path)?;
+    }
+
+    if let Some(error) = forget_error {
+        return Err(error);
     }
 
     Ok(())
