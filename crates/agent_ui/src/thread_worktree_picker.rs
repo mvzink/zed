@@ -5,13 +5,12 @@ use std::sync::Arc;
 use agent_settings::AgentSettings;
 use fs::Fs;
 use fuzzy::StringMatchCandidate;
-use git::repository::Worktree as GitWorktree;
 use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement, Render, SharedString, Styled, Task, Window, rems,
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
-use project::{Project, git_store::RepositoryId};
+use project::Project;
 use settings::{NewThreadLocation, Settings, update_settings_file};
 use ui::{
     Divider, DocumentationAside, HighlightedLabel, Label, LabelCommon, ListItem, ListItemSpacing,
@@ -21,6 +20,7 @@ use util::ResultExt as _;
 use util::paths::PathExt;
 
 use crate::ui::HoldForDefault;
+use crate::workspace_provider::{self, LinkedWorkspace};
 use crate::{NewWorktreeBranchTarget, StartThreadIn};
 
 pub(crate) struct ThreadWorktreePicker {
@@ -48,40 +48,73 @@ impl ThreadWorktreePicker {
             _ => NewWorktreeBranchTarget::default(),
         };
 
-        let all_worktrees: Vec<_> = project
-            .read(cx)
-            .repositories(cx)
-            .iter()
-            .map(|(repo_id, repo)| (*repo_id, repo.read(cx).linked_worktrees.clone()))
+        // Count unique VCS roots (deduplicating colocated jj+git repos).
+        let mut vcs_roots = std::collections::HashSet::new();
+        let project_ref = project.read(cx);
+        for (_, repo) in project_ref.repositories(cx).iter() {
+            vcs_roots.insert(
+                repo.read(cx)
+                    .snapshot()
+                    .work_directory_abs_path
+                    .to_path_buf(),
+            );
+        }
+        let jj_roots: Vec<PathBuf> = project_ref
+            .visible_worktrees(cx)
+            .filter_map(|wt| {
+                let path = wt.read(cx).abs_path();
+                if workspace_provider::is_jj_repo(&path) {
+                    Some(path.to_path_buf())
+                } else {
+                    None
+                }
+            })
             .collect();
+        for jj_root in &jj_roots {
+            vcs_roots.insert(jj_root.clone());
+        }
+        let has_multiple_repositories = vcs_roots.len() > 1;
 
-        let has_multiple_repositories = all_worktrees.len() > 1;
-
-        let linked_worktrees: Vec<_> = if has_multiple_repositories {
+        // Collect git linked worktrees as LinkedWorkspace entries.
+        let all_linked_workspaces: Vec<LinkedWorkspace> = if has_multiple_repositories {
             Vec::new()
         } else {
-            all_worktrees
+            project_ref
+                .repositories(cx)
                 .iter()
-                .flat_map(|(_, worktrees)| worktrees.iter())
-                .filter(|worktree| {
-                    !project_worktree_paths
+                .flat_map(|(_, repo)| {
+                    repo.read(cx)
+                        .linked_worktrees()
                         .iter()
-                        .any(|project_path| project_path == &worktree.path)
+                        .map(|wt| LinkedWorkspace {
+                            path: wt.path.clone(),
+                            display_name: wt.display_name().to_string(),
+                            ref_name: wt.branch_name().map(|s| s.to_string()),
+                        })
+                        .collect::<Vec<_>>()
                 })
-                .cloned()
                 .collect()
         };
+
+        let visible_workspaces: Vec<_> = all_linked_workspaces
+            .iter()
+            .filter(|ws| {
+                !project_worktree_paths
+                    .iter()
+                    .any(|project_path| *project_path == ws.path)
+            })
+            .collect();
 
         let mut initial_matches = vec![
             ThreadWorktreeEntry::CurrentWorktree,
             ThreadWorktreeEntry::NewWorktree,
         ];
 
-        if !linked_worktrees.is_empty() {
+        if !visible_workspaces.is_empty() {
             initial_matches.push(ThreadWorktreeEntry::Separator);
-            for worktree in &linked_worktrees {
+            for workspace in &visible_workspaces {
                 initial_matches.push(ThreadWorktreeEntry::LinkedWorktree {
-                    worktree: worktree.clone(),
+                    workspace: (*workspace).clone(),
                     positions: Vec::new(),
                 });
             }
@@ -92,13 +125,14 @@ impl ThreadWorktreePicker {
             StartThreadIn::NewWorktree { .. } => 1,
             StartThreadIn::LinkedWorktree { path, .. } => initial_matches
                 .iter()
-                .position(|entry| matches!(entry, ThreadWorktreeEntry::LinkedWorktree { worktree, .. } if worktree.path == *path))
+                .position(|entry| matches!(entry, ThreadWorktreeEntry::LinkedWorktree { workspace, .. } if workspace.path == *path))
                 .unwrap_or(0),
         };
 
         let delegate = ThreadWorktreePickerDelegate {
             matches: initial_matches,
-            all_worktrees,
+            all_linked_workspaces,
+            has_multiple_repositories,
             project_worktree_paths,
             selected_index,
             project,
@@ -151,7 +185,7 @@ enum ThreadWorktreeEntry {
     NewWorktree,
     Separator,
     LinkedWorktree {
-        worktree: GitWorktree,
+        workspace: LinkedWorkspace,
         positions: Vec<usize>,
     },
     CreateNamed {
@@ -162,7 +196,8 @@ enum ThreadWorktreeEntry {
 
 pub(crate) struct ThreadWorktreePickerDelegate {
     matches: Vec<ThreadWorktreeEntry>,
-    all_worktrees: Vec<(RepositoryId, Arc<[GitWorktree]>)>,
+    all_linked_workspaces: Vec<LinkedWorkspace>,
+    has_multiple_repositories: bool,
     project_worktree_paths: Vec<PathBuf>,
     selected_index: usize,
     preserved_branch_target: NewWorktreeBranchTarget,
@@ -239,33 +274,29 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        let has_multiple_repositories = self.all_worktrees.len() > 1;
-
-        let linked_worktrees: Vec<_> = if has_multiple_repositories {
+        let linked_workspaces: Vec<_> = if self.has_multiple_repositories {
             Vec::new()
         } else {
-            self.all_worktrees
+            self.all_linked_workspaces
                 .iter()
-                .flat_map(|(_, worktrees)| worktrees.iter())
-                .filter(|worktree| {
+                .filter(|ws| {
                     !self
                         .project_worktree_paths
                         .iter()
-                        .any(|project_path| project_path == &worktree.path)
+                        .any(|project_path| *project_path == ws.path)
                 })
                 .cloned()
                 .collect()
         };
 
         let normalized_query = query.replace(' ', "-");
-        let has_named_worktree = self.all_worktrees.iter().any(|(_, worktrees)| {
-            worktrees
-                .iter()
-                .any(|worktree| worktree.display_name() == normalized_query)
-        });
-        let create_named_disabled_reason = if has_multiple_repositories {
+        let has_named_workspace = self
+            .all_linked_workspaces
+            .iter()
+            .any(|ws| ws.display_name == normalized_query);
+        let create_named_disabled_reason = if self.has_multiple_repositories {
             Some("Cannot create a named worktree in a project with multiple repositories".into())
-        } else if has_named_worktree {
+        } else if has_named_workspace {
             Some("A worktree with this name already exists".into())
         } else {
             None
@@ -277,26 +308,26 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
         ];
 
         if query.is_empty() {
-            if !linked_worktrees.is_empty() {
+            if !linked_workspaces.is_empty() {
                 matches.push(ThreadWorktreeEntry::Separator);
             }
-            for worktree in &linked_worktrees {
+            for workspace in &linked_workspaces {
                 matches.push(ThreadWorktreeEntry::LinkedWorktree {
-                    worktree: worktree.clone(),
+                    workspace: workspace.clone(),
                     positions: Vec::new(),
                 });
             }
-        } else if linked_worktrees.is_empty() {
+        } else if linked_workspaces.is_empty() {
             matches.push(ThreadWorktreeEntry::Separator);
             matches.push(ThreadWorktreeEntry::CreateNamed {
                 name: normalized_query,
                 disabled_reason: create_named_disabled_reason,
             });
         } else {
-            let candidates: Vec<_> = linked_worktrees
+            let candidates: Vec<_> = linked_workspaces
                 .iter()
                 .enumerate()
-                .map(|(ix, worktree)| StringMatchCandidate::new(ix, worktree.display_name()))
+                .map(|(ix, ws)| StringMatchCandidate::new(ix, &ws.display_name))
                 .collect();
 
             let executor = cx.background_executor().clone();
@@ -315,7 +346,7 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
                 .await
             });
 
-            let linked_worktrees_clone = linked_worktrees;
+            let linked_workspaces_clone = linked_workspaces;
             return cx.spawn_in(window, async move |picker, cx| {
                 let fuzzy_matches = task.await;
 
@@ -334,14 +365,15 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
 
                         for candidate in &fuzzy_matches {
                             new_matches.push(ThreadWorktreeEntry::LinkedWorktree {
-                                worktree: linked_worktrees_clone[candidate.candidate_id].clone(),
+                                workspace: linked_workspaces_clone[candidate.candidate_id]
+                                    .clone(),
                                 positions: candidate.positions.clone(),
                             });
                         }
 
-                        let has_exact_match = linked_worktrees_clone
+                        let has_exact_match = linked_workspaces_clone
                             .iter()
-                            .any(|worktree| worktree.display_name() == query);
+                            .any(|ws| ws.display_name == query);
 
                         if !has_exact_match {
                             if !has_extra_entries {
@@ -397,11 +429,11 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
                 }
                 window.dispatch_action(Box::new(self.new_worktree_action(None)), cx);
             }
-            ThreadWorktreeEntry::LinkedWorktree { worktree, .. } => {
+            ThreadWorktreeEntry::LinkedWorktree { workspace, .. } => {
                 window.dispatch_action(
                     Box::new(StartThreadIn::LinkedWorktree {
-                        path: worktree.path.clone(),
-                        display_name: worktree.display_name().to_string(),
+                        path: workspace.path.clone(),
+                        display_name: workspace.display_name.clone(),
                     }),
                     cx,
                 );
@@ -505,17 +537,20 @@ impl PickerDelegate for ThreadWorktreePickerDelegate {
                 )
             }
             ThreadWorktreeEntry::LinkedWorktree {
-                worktree,
+                workspace,
                 positions,
             } => {
-                let display_name = worktree.display_name();
-                let first_line = display_name.lines().next().unwrap_or(display_name);
+                let display_name = &workspace.display_name;
+                let first_line = display_name
+                    .lines()
+                    .next()
+                    .unwrap_or(display_name.as_str());
                 let positions: Vec<_> = positions
                     .iter()
                     .copied()
                     .filter(|&pos| pos < first_line.len())
                     .collect();
-                let path = worktree.path.compact();
+                let path = workspace.path.compact();
 
                 Some(
                     ListItem::new(SharedString::from(format!("linked-worktree-{ix}")))
